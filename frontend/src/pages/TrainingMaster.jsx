@@ -121,6 +121,12 @@ export default function TrainingMaster({ token, user, selectedBranch }) {
   const [emailResultModalData, setEmailResultModalData] = useState(null);
   const [isEmailResultModalOpen, setIsEmailResultModalOpen] = useState(false);
 
+  // Training Periods Management State
+  const [trainingPeriods, setTrainingPeriods] = useState([]);
+  const [isPeriodModalOpen, setIsPeriodModalOpen] = useState(false);
+  const [newPeriod, setNewPeriod] = useState({ name: '', months: 1, description: '' });
+  const [periodLoading, setPeriodLoading] = useState(false);
+
   const triggerToast = (message, type = 'success') => {
     setToast({ message, type });
     setTimeout(() => setToast(null), 4000);
@@ -238,6 +244,7 @@ export default function TrainingMaster({ token, user, selectedBranch }) {
   useEffect(() => {
     fetchWaConfig();
     fetchEmailConfig();
+    fetchTrainingPeriods();
   }, [token]);
 
   // Handle WhatsApp Config Save
@@ -329,7 +336,7 @@ export default function TrainingMaster({ token, user, selectedBranch }) {
         },
         body: JSON.stringify({
           base_url: `http://${window.location.hostname}:5173`,
-          notify_candidates: false
+          notify_candidates: true
         })
       });
       const data = await res.json();
@@ -458,7 +465,7 @@ export default function TrainingMaster({ token, user, selectedBranch }) {
         body: JSON.stringify({
           employee_ids: selectedTraineeIds,
           base_url: `http://${window.location.hostname}:5173`,
-          notify_candidates: false
+          notify_candidates: true
         })
       });
       const data = await res.json();
@@ -520,7 +527,7 @@ export default function TrainingMaster({ token, user, selectedBranch }) {
           department: deptFilter !== 'All' ? deptFilter : '',
           only_unsent: true,
           base_url: `http://${window.location.hostname}:5173`,
-          notify_candidates: false
+          notify_candidates: true
         })
       });
       const data = await res.json();
@@ -647,6 +654,70 @@ export default function TrainingMaster({ token, user, selectedBranch }) {
       triggerToast("Error sending test email", "error");
     } finally {
       setTestingEmail(false);
+    }
+  };
+
+  // Fetch Training Periods
+  const fetchTrainingPeriods = async () => {
+    try {
+      const res = await fetch(`http://${window.location.hostname}:8000/api/training-periods/`, {
+        headers: { 'Authorization': `Token ${token}` }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setTrainingPeriods(data);
+      }
+    } catch (e) {
+      console.error("Failed to load training periods", e);
+    }
+  };
+
+  const handleCreatePeriod = async (e) => {
+    e.preventDefault();
+    if (!newPeriod.name || !newPeriod.months) {
+      triggerToast('Please provide a name and month duration', 'error');
+      return;
+    }
+    setPeriodLoading(true);
+    try {
+      const res = await fetch(`http://${window.location.hostname}:8000/api/training-periods/`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Token ${token}`
+        },
+        body: JSON.stringify(newPeriod)
+      });
+      if (res.ok) {
+        triggerToast('Training Period created successfully!');
+        setNewPeriod({ name: '', months: 1, description: '' });
+        fetchTrainingPeriods();
+      } else {
+        const err = await res.json();
+        triggerToast(err.name?.[0] || 'Failed to create training period', 'error');
+      }
+    } catch (err) {
+      triggerToast('Error creating training period', 'error');
+    } finally {
+      setPeriodLoading(false);
+    }
+  };
+
+  const handleDeletePeriod = async (id) => {
+    if (!window.confirm('Are you sure you want to delete this training period?')) return;
+    try {
+      const res = await fetch(`http://${window.location.hostname}:8000/api/training-periods/${id}/`, {
+        method: 'DELETE',
+        headers: { 'Authorization': `Token ${token}` }
+      });
+      if (res.ok) {
+        triggerToast('Training Period removed');
+        fetchTrainingPeriods();
+      } else {
+        triggerToast('Failed to delete training period', 'error');
+      }
+    } catch (e) {
+      triggerToast('Error deleting training period', 'error');
     }
   };
 
@@ -865,6 +936,16 @@ export default function TrainingMaster({ token, user, selectedBranch }) {
           >
             <RefreshCw size={15} className={runningAlertScan ? "spin" : ""} />
             <span>{runningAlertScan ? "Scanning & Sending..." : "Run 7-Day Alert Check (Email)"}</span>
+          </button>
+
+          <button 
+            className="btn btn-secondary" 
+            onClick={() => { setIsPeriodModalOpen(true); fetchTrainingPeriods(); }}
+            title="Configure Training Periods (e.g. 1 Month, 3 Months, 6 Months)"
+            style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px' }}
+          >
+            <Clock size={15} />
+            <span>Training Periods</span>
           </button>
 
           <button 
@@ -1191,14 +1272,14 @@ export default function TrainingMaster({ token, user, selectedBranch }) {
                         <span 
                           className="badge" 
                           style={{ 
-                            backgroundColor: t.training_period_months === 6 ? 'rgba(147, 51, 234, 0.12)' : 'rgba(59, 130, 246, 0.12)', 
-                            color: t.training_period_months === 6 ? '#7e22ce' : '#2563eb', 
+                            backgroundColor: (t.training_period_months || 1) >= 6 ? 'rgba(147, 51, 234, 0.12)' : 'rgba(59, 130, 246, 0.12)', 
+                            color: (t.training_period_months || 1) >= 6 ? '#7e22ce' : '#2563eb', 
                             fontWeight: '700',
                             fontSize: '11px',
                             padding: '2px 8px'
                           }}
                         >
-                          {t.training_period_months === 6 ? '6 Months' : '1 Month'}
+                          {t.training_period_months ? `${t.training_period_months} ${t.training_period_months === 1 ? 'Month' : 'Months'}` : '1 Month'}
                         </span>
                         <div style={{ fontWeight: '600', color: isDue ? '#b45309' : 'inherit', marginTop: '4px', fontSize: '12px' }}>
                           {t.training_end_date}
@@ -1538,8 +1619,16 @@ export default function TrainingMaster({ token, user, selectedBranch }) {
                     required
                     style={{ fontSize: '13px', padding: '6px 10px', color: '#000000', backgroundColor: '#ffffff', borderColor: 'var(--border-color)' }}
                   >
-                    <option value={1}>1 Month</option>
-                    <option value={6}>6 Months</option>
+                    {trainingPeriods && trainingPeriods.length > 0 ? (
+                      trainingPeriods.map(p => (
+                        <option key={p.id} value={p.months}>{p.name} ({p.months} {p.months === 1 ? 'Month' : 'Months'})</option>
+                      ))
+                    ) : (
+                      <>
+                        <option value={1}>1 Month</option>
+                        <option value={6}>6 Months</option>
+                      </>
+                    )}
                   </select>
                 </div>
                 <div className="form-group" style={{ marginBottom: '12px' }}>
@@ -1758,8 +1847,16 @@ export default function TrainingMaster({ token, user, selectedBranch }) {
                     onChange={(e) => setEditingTrainee({ ...editingTrainee, training_period_months: parseInt(e.target.value, 10) })}
                     style={{ fontSize: '13px', padding: '6px 10px', color: '#000000', backgroundColor: '#ffffff', borderColor: 'var(--border-color)' }}
                   >
-                    <option value={1}>1 Month</option>
-                    <option value={6}>6 Months</option>
+                    {trainingPeriods && trainingPeriods.length > 0 ? (
+                      trainingPeriods.map(p => (
+                        <option key={p.id} value={p.months}>{p.name} ({p.months} {p.months === 1 ? 'Month' : 'Months'})</option>
+                      ))
+                    ) : (
+                      <>
+                        <option value={1}>1 Month</option>
+                        <option value={6}>6 Months</option>
+                      </>
+                    )}
                   </select>
                 </div>
                 <div className="form-group" style={{ marginBottom: '12px' }}>
@@ -2462,6 +2559,138 @@ export default function TrainingMaster({ token, user, selectedBranch }) {
                 style={{ padding: '8px 20px', fontSize: '13px' }}
               >
                 Close Report
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Training Periods Management Modal */}
+      {isPeriodModalOpen && (
+        <div className="modal-overlay">
+          <div className="modal-content" style={{ maxWidth: '620px', width: '90%', maxHeight: '90vh', overflowY: 'auto' }}>
+            <div className="modal-header">
+              <h2 className="modal-title" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <Clock size={18} color="var(--primary)" />
+                <span>Training Periods Configuration</span>
+              </h2>
+            </div>
+
+            <p style={{ fontSize: '13px', color: 'var(--text-muted)', marginBottom: '16px' }}>
+              Define standard training durations for IQRAA staff (e.g., 1 Month, 3 Months, 6 Months, 1 Year). 
+              These periods automatically calculate training completion due dates and trigger reminder emails.
+            </p>
+
+            {/* Add New Period Form */}
+            <form onSubmit={handleCreatePeriod} style={{ backgroundColor: 'var(--bg-secondary, #f8fafc)', padding: '14px 16px', borderRadius: '8px', border: '1px solid var(--border-color)', marginBottom: '20px' }}>
+              <div style={{ fontWeight: '600', fontSize: '13px', marginBottom: '10px', color: 'var(--text-color)' }}>
+                Add New Training Period
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 0.8fr 1.5fr auto', gap: '10px', alignItems: 'flex-end' }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: '11px', fontWeight: '600', color: 'var(--text-muted)', marginBottom: '4px' }}>Period Name *</label>
+                  <input
+                    type="text"
+                    className="form-control"
+                    placeholder="e.g. 3 Months"
+                    value={newPeriod.name}
+                    onChange={(e) => setNewPeriod({ ...newPeriod, name: e.target.value })}
+                    required
+                    style={{ fontSize: '12px', padding: '6px 8px' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '11px', fontWeight: '600', color: 'var(--text-muted)', marginBottom: '4px' }}>Duration (Months) *</label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="60"
+                    className="form-control"
+                    placeholder="e.g. 3"
+                    value={newPeriod.months}
+                    onChange={(e) => setNewPeriod({ ...newPeriod, months: parseInt(e.target.value, 10) || 1 })}
+                    required
+                    style={{ fontSize: '12px', padding: '6px 8px' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '11px', fontWeight: '600', color: 'var(--text-muted)', marginBottom: '4px' }}>Description</label>
+                  <input
+                    type="text"
+                    className="form-control"
+                    placeholder="Optional notes"
+                    value={newPeriod.description}
+                    onChange={(e) => setNewPeriod({ ...newPeriod, description: e.target.value })}
+                    style={{ fontSize: '12px', padding: '6px 8px' }}
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={periodLoading}
+                  style={{ height: '32px', fontSize: '12px', padding: '0 12px', whiteSpace: 'nowrap' }}
+                >
+                  {periodLoading ? 'Adding...' : 'Add Period'}
+                </button>
+              </div>
+            </form>
+
+            {/* List of Configured Periods */}
+            <div style={{ marginBottom: '16px' }}>
+              <div style={{ fontWeight: '600', fontSize: '13px', marginBottom: '8px' }}>Configured Periods</div>
+              <div className="table-responsive" style={{ border: '1px solid var(--border-color)', borderRadius: '6px' }}>
+                <table className="table" style={{ margin: 0 }}>
+                  <thead style={{ backgroundColor: 'var(--bg-secondary, #f8fafc)', fontSize: '11px' }}>
+                    <tr>
+                      <th style={{ padding: '8px 12px' }}>Period Name</th>
+                      <th style={{ padding: '8px 12px' }}>Months</th>
+                      <th style={{ padding: '8px 12px' }}>Description</th>
+                      <th style={{ padding: '8px 12px', textAlign: 'center' }}>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {trainingPeriods && trainingPeriods.length > 0 ? (
+                      trainingPeriods.map((period) => (
+                        <tr key={period.id} style={{ fontSize: '12px', borderTop: '1px solid var(--border-color)' }}>
+                          <td style={{ padding: '8px 12px', fontWeight: '600' }}>{period.name}</td>
+                          <td style={{ padding: '8px 12px' }}>
+                            <span className="badge" style={{ backgroundColor: period.months >= 6 ? 'rgba(147, 51, 234, 0.12)' : 'rgba(59, 130, 246, 0.12)', color: period.months >= 6 ? '#7e22ce' : '#2563eb' }}>
+                              {period.months} {period.months === 1 ? 'Month' : 'Months'}
+                            </span>
+                          </td>
+                          <td style={{ padding: '8px 12px', color: 'var(--text-muted)' }}>{period.description || '-'}</td>
+                          <td style={{ padding: '8px 12px', textAlign: 'center' }}>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => handleDeletePeriod(period.id)}
+                              style={{ color: '#ef4444', padding: '4px', background: 'transparent', border: 'none', cursor: 'pointer' }}
+                              title="Delete Period"
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    ) : (
+                      <tr>
+                        <td colSpan="4" style={{ textAlign: 'center', padding: '16px', color: 'var(--text-muted)', fontSize: '12px' }}>
+                          No training periods defined. Standard 1 Month and 6 Months will be used by default.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="modal-actions" style={{ borderTop: '1px solid var(--border-color)', paddingTop: '12px', display: 'flex', justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setIsPeriodModalOpen(false)}
+                style={{ padding: '6px 16px', fontSize: '13px' }}
+              >
+                Close
               </button>
             </div>
           </div>

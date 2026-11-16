@@ -224,6 +224,21 @@ class TrainingEmployee(models.Model):
         return f"{self.employee_code} - {self.name} ({self.department})"
 
 
+class TrainingPeriod(models.Model):
+    name = models.CharField(max_length=100, unique=True, help_text="e.g. 1 Month, 3 Months, 6 Months, 1 Year")
+    months = models.IntegerField(default=1, help_text="Duration in months (e.g. 1, 3, 6, 12)")
+    description = models.CharField(max_length=255, blank=True, default='')
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['months', 'name']
+
+    def __str__(self):
+        return f"{self.name} ({self.months}M)"
+
+
 class WhatsAppConfig(models.Model):
     api_token = models.TextField(blank=True, default='', help_text="Meta System User Access Token")
     phone_number_id = models.CharField(max_length=100, blank=True, default='', help_text="Meta WhatsApp Phone Number ID")

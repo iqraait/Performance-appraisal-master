@@ -774,14 +774,21 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
         body: uploadData
       });
 
-      const result = await response.json();
+      let result = null;
+      try {
+        result = await response.json();
+      } catch (jsonErr) {
+        result = null;
+      }
+
       if (response.ok || response.status === 207) {
-        setImportSummary(result.summary);
-        setFailedRows(result.failed_rows || []);
+        setImportSummary(result ? result.summary : null);
+        setFailedRows(result && result.failed_rows ? result.failed_rows : []);
         triggerToast('Import processed!');
         fetchEmployees();
       } else {
-        triggerToast(result.error || 'Import failed', 'error');
+        const errMsg = (result && result.error) ? result.error : `Import failed (Server returned HTTP ${response.status})`;
+        triggerToast(errMsg, 'error');
       }
     } catch (err) {
       triggerToast('Network error during Excel upload', 'error');

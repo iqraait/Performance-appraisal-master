@@ -13,6 +13,7 @@ from .views import (
     CurrentUserView,
     PasswordResetView,
     TrainingEmployeeViewSet,
+    TrainingPeriodViewSet,
     TrainingExcelImportView,
     WhatsAppConfigView,
     EmailConfigView,
@@ -35,6 +36,7 @@ router.register(r'branches', BranchViewSet, basename='branch')
 router.register(r'department-admins', DepartmentAdminViewSet, basename='department-admin')
 router.register(r'locations', DutyLocationViewSet, basename='location')
 router.register(r'training-employees', TrainingEmployeeViewSet, basename='training-employee')
+router.register(r'training-periods', TrainingPeriodViewSet, basename='training-period')
 router.register(r'trainee-assessments', TraineeAssessmentViewSet, basename='trainee-assessment')
 router.register(r'incentives/periods', IncentivePeriodViewSet, basename='incentive-period')
 router.register(r'incentives/division-rates', DivisionRateViewSet, basename='division-rate')

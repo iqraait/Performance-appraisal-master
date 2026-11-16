@@ -19,14 +19,14 @@ from rest_framework.authtoken.models import Token
 from rest_framework.authtoken.views import ObtainAuthToken
 
 from .models import (
-    Employee, Appraisal, Branch, DepartmentAdmin, TrainingEmployee, 
+    Employee, Appraisal, Branch, DepartmentAdmin, TrainingEmployee, TrainingPeriod,
     WhatsAppConfig, EmailConfig, TraineeAssessment,
     IncentivePeriod, DivisionRate, EmployeeLevelConfig, ExperienceLevelConfig, IncentiveRecord,
     DutyLocation
 )
 from .serializers import (
     EmployeeSerializer, AppraisalSerializer, UserSerializer, 
-    BranchSerializer, DepartmentAdminSerializer, TrainingEmployeeSerializer, WhatsAppConfigSerializer,
+    BranchSerializer, DepartmentAdminSerializer, TrainingEmployeeSerializer, TrainingPeriodSerializer, WhatsAppConfigSerializer,
     EmailConfigSerializer, TraineeAssessmentSerializer,
     IncentivePeriodSerializer, DivisionRateSerializer, EmployeeLevelConfigSerializer, 
     ExperienceLevelConfigSerializer, IncentiveRecordSerializer,
@@ -117,10 +117,13 @@ def matches_exact_location(emp_loc, allowed_locs):
             if c:
                 emp_tokens.add(c.lower())
     for al in allowed_locs:
-        al_raw = str(al).strip().lower()
-        al_clean = clean_loc_token(al).lower()
-        if al_raw in emp_tokens or al_clean in emp_tokens:
-            return True
+        for al_sub in str(al).split(','):
+            al_raw = str(al_sub).strip().lower()
+            if not al_raw:
+                continue
+            al_clean = clean_loc_token(al_sub).lower()
+            if al_raw in emp_tokens or (al_clean and al_clean in emp_tokens):
+                return True
     return False
 
 
@@ -205,11 +208,89 @@ class SimpleHTMLTableParser(HTMLParser):
             self.current_cell.append(data)
 
 
-def extract_tabular_data(uploaded_file):
+def _parse_candidate_sheet(s_name, all_raw_rows, branch_hint=None):
+    if not all_raw_rows:
+        return None
+    # Find header row (check first 15 rows)
+    h_idx = 0
+    header_keywords = {'employee code', 'emp code', 'code', 'employee name', 'emp name', 'name', 'department', 'dept', 'slno', 'sl no', 'doj', 'joining date'}
+    found_header = False
+    for idx, row in enumerate(all_raw_rows[:15]):
+        row_str = ' '.join(str(c).lower() for c in row if c is not None)
+        if any(kw in row_str for kw in header_keywords):
+            h_idx = idx
+            found_header = True
+            break
+    
+    headers = [str(c).strip() if c is not None else "" for c in all_raw_rows[h_idx]]
+    data_rows = all_raw_rows[h_idx + 1:]
+    return {
+        'name': s_name,
+        'headers': headers,
+        'rows': data_rows,
+        'found_header': found_header
+    }
+
+def _pick_best_sheet(candidates, branch_hint=None):
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    
+    b_hint = (branch_hint or '').strip().lower()
+    if not b_hint:
+        for c in candidates:
+            if c['found_header'] and c['rows']:
+                return c
+        return candidates[0]
+
+    abbr_map = {
+        'wyn': ['wayanad', 'sulthan bathery', 'bathery'],
+        'vkd': ['vazhakkad'],
+        'tlp': ['thottilpalam', 'thamarassery', 'rahma']
+    }
+
+    # 1. Check data rows for Organization / Branch column matching branch_hint
+    for c in candidates:
+        if not c['rows']:
+            continue
+        headers = c['headers']
+        org_col_idx = None
+        for i, h in enumerate(headers):
+            if any(k in h.lower() for k in ['organization', 'org', 'branch', 'unit', 'hospital']):
+                org_col_idx = i
+                break
+        if org_col_idx is not None:
+            for row in c['rows'][:30]:
+                if org_col_idx < len(row):
+                    cell_val = str(row[org_col_idx]).lower()
+                    if cell_val:
+                        if b_hint in cell_val or cell_val in b_hint:
+                            return c
+                        if any(w in cell_val for w in b_hint.split() if len(w) > 3 and w not in ['iqraa', 'hospital', 'clinic', 'centre', 'community']):
+                            return c
+
+    # 2. Check sheet name match
+    for c in candidates:
+        s_lower = c['name'].lower()
+        if s_lower == b_hint or s_lower in b_hint or b_hint in s_lower:
+            return c
+        for abbr, targets in abbr_map.items():
+            if s_lower == abbr and any(t in b_hint for t in targets):
+                return c
+
+    # 3. Fallback: first candidate with found_header and data rows
+    for c in candidates:
+        if c['found_header'] and c['rows']:
+            return c
+
+    return candidates[0]
+
+def extract_tabular_data(uploaded_file, branch_hint=None):
     """
     Universally extracts (headers, rows) from:
-    1. .xlsx (Office Open XML via openpyxl)
-    2. .xls (Excel 97-2004 binary BIFF via xlrd)
+    1. .xlsx (Office Open XML via openpyxl) - multi-sheet aware
+    2. .xls (Excel 97-2004 binary BIFF via xlrd) - multi-sheet aware
     3. HTML-table based .xls exports (via SimpleHTMLTableParser)
     4. XML Spreadsheet 2003 (SpreadsheetML)
     5. CSV / TSV text files
@@ -224,47 +305,59 @@ def extract_tabular_data(uploaded_file):
     if not filename.endswith('.xls'):
         try:
             wb = openpyxl.load_workbook(io.BytesIO(raw_content), read_only=True, data_only=True)
-            sheet = wb.active
-            all_rows = list(sheet.iter_rows(values_only=True))
-            if all_rows:
-                headers = [str(c).strip() if c is not None else "" for c in all_rows[0]]
-                rows = all_rows[1:]
-                return headers, rows
+            candidates = []
+            for sname in wb.sheetnames:
+                sheet = wb[sname]
+                all_rows = list(sheet.iter_rows(values_only=True))
+                parsed = _parse_candidate_sheet(sname, all_rows, branch_hint)
+                if parsed and parsed['rows']:
+                    candidates.append(parsed)
+            if candidates:
+                best = _pick_best_sheet(candidates, branch_hint)
+                if best:
+                    return best['headers'], best['rows']
         except Exception:
             pass
 
     # 2. Try xlrd for .xls binary BIFF format
     try:
         book = xlrd.open_workbook(file_contents=raw_content)
-        sheet = book.sheet_by_index(0)
-        all_rows = []
-        for r in range(sheet.nrows):
-            row_vals = []
-            for c in range(sheet.ncols):
-                cell = sheet.cell(r, c)
-                if cell.ctype == xlrd.XL_CELL_DATE:
-                    try:
-                        date_tuple = xlrd.xldate_as_tuple(cell.value, book.datemode)
-                        val = datetime.date(*date_tuple[:3])
-                    except Exception:
-                        val = cell.value
-                elif cell.ctype == xlrd.XL_CELL_NUMBER:
-                    if cell.value.is_integer():
-                        val = int(cell.value)
+        candidates = []
+        for s_idx, sname in enumerate(book.sheet_names()):
+            sheet = book.sheet_by_index(s_idx)
+            if sheet.nrows == 0:
+                continue
+            all_rows = []
+            for r in range(sheet.nrows):
+                row_vals = []
+                for c in range(sheet.ncols):
+                    cell = sheet.cell(r, c)
+                    if cell.ctype == xlrd.XL_CELL_DATE:
+                        try:
+                            date_tuple = xlrd.xldate_as_tuple(cell.value, book.datemode)
+                            val = datetime.date(*date_tuple[:3])
+                        except Exception:
+                            val = cell.value
+                    elif cell.ctype == xlrd.XL_CELL_NUMBER:
+                        if cell.value.is_integer():
+                            val = int(cell.value)
+                        else:
+                            val = cell.value
+                    elif cell.ctype == xlrd.XL_CELL_BOOLEAN:
+                        val = bool(cell.value)
+                    elif cell.ctype == xlrd.XL_CELL_EMPTY:
+                        val = None
                     else:
                         val = cell.value
-                elif cell.ctype == xlrd.XL_CELL_BOOLEAN:
-                    val = bool(cell.value)
-                elif cell.ctype == xlrd.XL_CELL_EMPTY:
-                    val = None
-                else:
-                    val = cell.value
-                row_vals.append(val)
-            all_rows.append(row_vals)
-        if all_rows:
-            headers = [str(c).strip() if c is not None else "" for c in all_rows[0]]
-            rows = all_rows[1:]
-            return headers, rows
+                    row_vals.append(val)
+                all_rows.append(row_vals)
+            parsed = _parse_candidate_sheet(sname, all_rows, branch_hint)
+            if parsed and parsed['rows']:
+                candidates.append(parsed)
+        if candidates:
+            best = _pick_best_sheet(candidates, branch_hint)
+            if best:
+                return best['headers'], best['rows']
     except Exception:
         pass
 
@@ -281,9 +374,9 @@ def extract_tabular_data(uploaded_file):
             parser = SimpleHTMLTableParser()
             parser.feed(full_html)
             if parser.rows:
-                headers = [str(c).strip() for c in parser.rows[0]]
-                rows = parser.rows[1:]
-                return headers, rows
+                parsed = _parse_candidate_sheet("HTML", parser.rows, branch_hint)
+                if parsed:
+                    return parsed['headers'], parsed['rows']
         except Exception:
             pass
 
@@ -300,21 +393,26 @@ def extract_tabular_data(uploaded_file):
                 if any(row_vals):
                     all_rows.append(row_vals)
             if all_rows:
-                headers = [str(c).strip() for c in all_rows[0]]
-                rows = all_rows[1:]
-                return headers, rows
+                parsed = _parse_candidate_sheet("SpreadsheetML", all_rows, branch_hint)
+                if parsed:
+                    return parsed['headers'], parsed['rows']
         except Exception:
             pass
 
     # 5. Fallback: try openpyxl in case file was named .xls but is actually OOXML / .xlsx
     try:
         wb = openpyxl.load_workbook(io.BytesIO(raw_content), read_only=True, data_only=True)
-        sheet = wb.active
-        all_rows = list(sheet.iter_rows(values_only=True))
-        if all_rows:
-            headers = [str(c).strip() if c is not None else "" for c in all_rows[0]]
-            rows = all_rows[1:]
-            return headers, rows
+        candidates = []
+        for sname in wb.sheetnames:
+            sheet = wb[sname]
+            all_rows = list(sheet.iter_rows(values_only=True))
+            parsed = _parse_candidate_sheet(sname, all_rows, branch_hint)
+            if parsed and parsed['rows']:
+                candidates.append(parsed)
+        if candidates:
+            best = _pick_best_sheet(candidates, branch_hint)
+            if best:
+                return best['headers'], best['rows']
     except Exception:
         pass
 
@@ -324,9 +422,9 @@ def extract_tabular_data(uploaded_file):
         reader = csv.reader(io.StringIO(text))
         all_rows = [r for r in reader if any(r)]
         if all_rows:
-            headers = [str(c).strip() for c in all_rows[0]]
-            rows = all_rows[1:]
-            return headers, rows
+            parsed = _parse_candidate_sheet("CSV", all_rows, branch_hint)
+            if parsed:
+                return parsed['headers'], parsed['rows']
     except Exception:
         pass
 
@@ -1030,8 +1128,11 @@ class ExcelImportView(APIView):
             return Response({"error": "No file uploaded"}, status=status.HTTP_400_BAD_REQUEST)
         
         excel_file = request.FILES['file']
+        # Selected active branch fallback passed from frontend
+        selected_branch = request.data.get('selected_branch') or request.query_params.get('branch') or 'IQRAA INTERNATIONAL HOSPITAL & RESEARCH CENTRE'
+
         try:
-            headers, rows = extract_tabular_data(excel_file)
+            headers, rows = extract_tabular_data(excel_file, branch_hint=selected_branch)
         except Exception as e:
             return Response({"error": f"Invalid excel file format: {str(e)}"}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1057,9 +1158,6 @@ class ExcelImportView(APIView):
                 return Response({
                     "error": f"Missing required column matching: {rk.replace('_', ' ').title()}. Please check Excel headers."
                 }, status=status.HTTP_400_BAD_REQUEST)
-
-        # Selected active branch fallback passed from frontend
-        selected_branch = request.data.get('selected_branch') or request.query_params.get('branch') or 'IQRAA INTERNATIONAL HOSPITAL & RESEARCH CENTRE'
 
         # Target incentive period from request data or query param, or active period
         period_param = request.data.get('period_id') or request.query_params.get('period_id') or request.data.get('period')
@@ -1087,6 +1185,8 @@ class ExcelImportView(APIView):
             if not any(row_data):
                 continue
             
+            emp_code = ""
+            name = ""
             try:
                 raw_code = row_data[indices['employee_code']] if indices.get('employee_code') is not None and indices['employee_code'] < len(row_data) else ""
                 if isinstance(raw_code, float) and raw_code.is_integer():
@@ -1106,49 +1206,53 @@ class ExcelImportView(APIView):
                 cat_str = str(row_data[indices['category']]).strip() if 'category' in indices and indices['category'] < len(row_data) and row_data[indices['category']] else ""
                 lvl_str = str(row_data[indices['level']]).strip() if 'level' in indices and indices['level'] < len(row_data) and row_data[indices['level']] else ""
                 doj_raw = row_data[indices['date_of_joining']] if 'date_of_joining' in indices and indices['date_of_joining'] < len(row_data) else None
-            except IndexError:
-                failed_rows.append({
-                    "row": row_num,
-                    "code": "",
-                    "reason": "Missing cell values matching header layout"
-                })
-                continue
 
-            if not emp_code or not name:
-                failed_rows.append({
-                    "row": row_num,
-                    "code": emp_code,
-                    "reason": "Employee Code and Name cannot be empty"
-                })
-                continue
+                if not emp_code or not name:
+                    failed_rows.append({
+                        "row": row_num,
+                        "code": emp_code,
+                        "reason": "Employee Code and Name cannot be empty"
+                    })
+                    continue
 
-            # Parse Date of Joining
-            doj = parse_excel_date(doj_raw)
+                # Parse Date of Joining
+                doj = parse_excel_date(doj_raw)
 
-            # If branch is not explicitly provided, check if organization matches an existing Branch
-            if not branch_str and org_str:
-                matched_br = Branch.objects.filter(name__iexact=org_str).first()
-                if matched_br:
-                    branch_str = matched_br.name
+                # If branch is not explicitly provided, check if organization matches an existing Branch
+                if not branch_str and org_str:
+                    matched_br = Branch.objects.filter(name__iexact=org_str).first()
+                    if matched_br:
+                        branch_str = matched_br.name
 
-            # Fallback to selected_branch if branch_str is still empty
-            if not branch_str:
-                branch_str = selected_branch
+                # Fallback to selected_branch if branch_str is still empty
+                if not branch_str:
+                    branch_str = selected_branch
 
-            # Look up or create branch object
-            branch_obj = None
-            if branch_str:
-                branch_obj, _ = Branch.objects.get_or_create(name=branch_str)
+                # Look up or create branch object
+                branch_obj = None
+                if branch_str:
+                    branch_obj, _ = Branch.objects.get_or_create(name=branch_str)
 
-            # Auto-register unique division into DivisionRate if not exists
-            if div_str:
-                DivisionRate.objects.get_or_create(division_name=div_str, defaults={'rate': 0.0})
+                # Auto-register unique division into DivisionRate if not exists (branch-scoped)
+                if div_str:
+                    try:
+                        if branch_obj:
+                            DivisionRate.objects.get_or_create(branch=branch_obj, division_name=div_str, defaults={'rate': 0.0})
+                        else:
+                            DivisionRate.objects.get_or_create(branch__isnull=True, division_name=div_str, defaults={'rate': 0.0})
+                    except Exception:
+                        pass
 
-            # Auto-register unique employee level into EmployeeLevelConfig if not exists
-            if lvl_str:
-                EmployeeLevelConfig.objects.get_or_create(level_code=lvl_str, defaults={'description': f'Level {lvl_str}', 'score': 1.0})
+                # Auto-register unique employee level into EmployeeLevelConfig if not exists (branch-scoped)
+                if lvl_str:
+                    try:
+                        if branch_obj:
+                            EmployeeLevelConfig.objects.get_or_create(branch=branch_obj, level_code=lvl_str, defaults={'description': f'Level {lvl_str}', 'score': 1.0})
+                        else:
+                            EmployeeLevelConfig.objects.get_or_create(branch__isnull=True, level_code=lvl_str, defaults={'description': f'Level {lvl_str}', 'score': 1.0})
+                    except Exception:
+                        pass
 
-            try:
                 # Upsert employee (updates if exists, creates if new)
                 emp_obj, created = Employee.objects.update_or_create(
                     employee_code=emp_code,
@@ -1175,6 +1279,12 @@ class ExcelImportView(APIView):
                 # Auto-create user login credentials for the employee with default password Iqraa@123
                 if not User.objects.filter(username=emp_code).exists():
                     User.objects.create_user(username=emp_code, password='Iqraa@123', is_staff=False)
+            except IndexError:
+                failed_rows.append({
+                    "row": row_num,
+                    "code": emp_code,
+                    "reason": "Missing cell values matching header layout"
+                })
             except Exception as ex:
                 failed_rows.append({
                     "row": row_num,
@@ -1796,12 +1906,41 @@ class DashboardStatsView(APIView):
         }, status=status.HTTP_200_OK)
 
 
+_last_training_due_check_date = None
+
+def trigger_background_training_due_check():
+    global _last_training_due_check_date
+    today = datetime.date.today()
+    if _last_training_due_check_date != today:
+        _last_training_due_check_date = today
+        import threading
+        t = threading.Thread(target=check_and_send_all_due_email_reminders, daemon=True)
+        t.start()
+
+
+class TrainingPeriodViewSet(viewsets.ModelViewSet):
+    queryset = TrainingPeriod.objects.all().order_by('months', 'name')
+    serializer_class = TrainingPeriodSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        # Auto-seed standard 1 Month & 6 Months if table is empty
+        if not TrainingPeriod.objects.exists():
+            TrainingPeriod.objects.get_or_create(name='1 Month', defaults={'months': 1, 'description': 'Standard 1 Month Training'})
+            TrainingPeriod.objects.get_or_create(name='6 Months', defaults={'months': 6, 'description': 'Standard 6 Months Training'})
+        qs = super().get_queryset()
+        if self.request.query_params.get('active_only') == 'true':
+            qs = qs.filter(is_active=True)
+        return qs
+
+
 class TrainingEmployeeViewSet(viewsets.ModelViewSet):
     queryset = TrainingEmployee.objects.all().order_by('-date_of_joining', 'employee_code')
     serializer_class = TrainingEmployeeSerializer
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
+        trigger_background_training_due_check()
         queryset = super().get_queryset()
         user = self.request.user
         if user and user.is_authenticated and not user.is_superuser and hasattr(user, 'department_admin'):
@@ -1882,7 +2021,7 @@ class TrainingEmployeeViewSet(viewsets.ModelViewSet):
     def send_email(self, request, pk=None):
         trainee = self.get_object()
         custom_base_url = request.data.get('base_url')
-        notify_candidates = request.data.get('notify_candidates', False)
+        notify_candidates = request.data.get('notify_candidates', True)
         res = send_department_wise_trainee_emails(
             [trainee],
             is_reminder=False,
@@ -1949,7 +2088,7 @@ class TrainingEmployeeViewSet(viewsets.ModelViewSet):
             return Response({"error": "No trainees found for the provided IDs."}, status=status.HTTP_404_NOT_FOUND)
 
         custom_base_url = request.data.get('base_url')
-        notify_candidates = request.data.get('notify_candidates', False)
+        notify_candidates = request.data.get('notify_candidates', True)
 
         result = send_department_wise_trainee_emails(
             trainees,
@@ -1968,7 +2107,7 @@ class TrainingEmployeeViewSet(viewsets.ModelViewSet):
         """
         department = request.data.get('department')
         custom_base_url = request.data.get('base_url')
-        notify_candidates = request.data.get('notify_candidates', False)
+        notify_candidates = request.data.get('notify_candidates', True)
         only_unsent = request.data.get('only_unsent', True)
 
         qs = TrainingEmployee.objects.filter(status__in=['Training', 'Assessment Due'])
@@ -2099,8 +2238,9 @@ class TrainingExcelImportView(APIView):
             return Response({"error": "No file uploaded"}, status=status.HTTP_400_BAD_REQUEST)
 
         excel_file = request.FILES['file']
+        selected_branch = request.data.get('selected_branch') or request.query_params.get('branch') or 'IQRAA INTERNATIONAL HOSPITAL & RESEARCH CENTRE'
         try:
-            headers, rows = extract_tabular_data(excel_file)
+            headers, rows = extract_tabular_data(excel_file, branch_hint=selected_branch)
         except Exception as e:
             return Response({"error": f"Invalid excel file format: {str(e)}"}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -2178,13 +2318,17 @@ class TrainingExcelImportView(APIView):
                 doj_raw = row_data[indices['date_of_joining']] if 'date_of_joining' in indices and indices['date_of_joining'] < len(row_data) else None
                 cand_email = str(row_data[indices['email']]).strip() if 'email' in indices and indices['email'] < len(row_data) and row_data[indices['email']] else ""
                 
-                # Parse period (1 Month or 6 Months; default 1)
+                # Parse period (dynamic from digits or TrainingPeriod names, default 1)
                 period_raw = str(row_data[indices['training_period']]).strip() if 'training_period' in indices and indices['training_period'] < len(row_data) and row_data[indices['training_period']] else ""
                 period_months = 1
-                if '6' in period_raw:
-                    period_months = 6
-                elif '1' in period_raw:
-                    period_months = 1
+                if period_raw:
+                    digits = re.findall(r'\d+', period_raw)
+                    if digits:
+                        period_months = int(digits[0])
+                    else:
+                        tp_match = TrainingPeriod.objects.filter(name__iexact=period_raw).first()
+                        if tp_match:
+                            period_months = tp_match.months
             except IndexError:
                 failed_rows.append({"row": row_num, "code": "", "reason": "Missing cell values matching header"})
                 continue

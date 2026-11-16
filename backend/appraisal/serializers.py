@@ -1,7 +1,7 @@
 from rest_framework import serializers
 from django.db.models import Q
 from .models import (
-    Employee, Appraisal, Branch, DepartmentAdmin, TrainingEmployee, 
+    Employee, Appraisal, Branch, DepartmentAdmin, TrainingEmployee, TrainingPeriod,
     WhatsAppConfig, EmailConfig, TraineeAssessment,
     IncentivePeriod, DivisionRate, EmployeeLevelConfig, ExperienceLevelConfig, IncentiveRecord,
     DutyLocation
@@ -442,6 +442,12 @@ class TrainingEmployeeSerializer(serializers.ModelSerializer):
             User.objects.create_user(username=instance.employee_code, password='Iqraa@123', is_staff=False)
 
         return instance
+
+
+class TrainingPeriodSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = TrainingPeriod
+        fields = '__all__'
 
 
 class TraineeAssessmentSerializer(serializers.ModelSerializer):

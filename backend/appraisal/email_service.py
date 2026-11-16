@@ -212,19 +212,25 @@ def build_candidate_email(trainee):
     """
     Builds the exact email subject and bodies (text & html) for the Candidate.
     """
-    end_str = trainee.training_end_date.strftime('%d/%m/%Y') if trainee.training_end_date else '-'
+    end_str = trainee.training_end_date.strftime('%d-%m-%Y') if trainee.training_end_date else '-'
     subject = "Completion of Training Period"
 
-    plain_text = f"""Subject: Completion of Training Period
-Dear {trainee.name},
+    plain_text = f"""Dear {trainee.name},
+
 This is to inform you that your training period at IQRAA is nearing completion.
+
 Your training period will be completed on {end_str}. As part of the training completion process, your performance during the training period will be reviewed and assessed by the concerned Department Head.
+
 You are requested to contact the concerned Department Head for further proceedings regarding the completion of your training.
+
 For any queries or concerns, please contact the HR Department at Extension 252.
+
 Thank you for your cooperation.
 
 
+
 HR Dept.
+
 IQRAA International Hospital & Research Centre
 """
 
@@ -233,30 +239,41 @@ IQRAA International Hospital & Research Centre
 <head>
   <meta charset="utf-8">
   <style>
-    body {{ font-family: 'Segoe UI', Arial, sans-serif; color: #1e293b; line-height: 1.6; margin: 0; padding: 20px; }}
-    .title {{ font-size: 18px; font-weight: 700; color: #0f766e; margin-top: 0; margin-bottom: 16px; }}
-    .intro {{ font-size: 14px; margin-bottom: 14px; }}
-    .info-box {{ background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 14px 18px; margin: 16px 0; font-size: 14px; }}
+    body {{ font-family: 'Segoe UI', Arial, sans-serif; color: #1e293b; line-height: 1.6; margin: 0; padding: 20px; background-color: #f8fafc; }}
+    .container {{ max-width: 640px; margin: 0 auto; background-color: #ffffff; border-radius: 8px; border: 1px solid #e2e8f0; padding: 24px 28px; box-shadow: 0 2px 4px rgba(0,0,0,0.04); }}
+    .header-box {{ border-bottom: 2px solid #0f766e; padding-bottom: 12px; margin-bottom: 18px; }}
+    .hosp-title {{ font-size: 16px; font-weight: 800; color: #0f766e; text-transform: uppercase; margin: 0; }}
+    .hosp-sub {{ font-size: 12px; color: #64748b; margin-top: 2px; }}
+    .title {{ font-size: 17px; font-weight: 700; color: #0f766e; margin-top: 14px; margin-bottom: 16px; }}
+    .intro {{ font-size: 14px; margin-bottom: 14px; color: #334155; }}
+    .highlight-box {{ background-color: #f0fdfa; border: 1px solid #ccfbf1; border-radius: 6px; padding: 12px 16px; margin: 16px 0; font-size: 14px; color: #0f766e; }}
     .footer {{ margin-top: 24px; padding-top: 14px; border-top: 1px solid #e2e8f0; font-size: 13px; color: #475569; }}
   </style>
 </head>
 <body>
-  <div class="title">Completion of Training Period</div>
+  <div class="container">
+    <div class="header-box">
+      <div class="hosp-title">IQRAA International Hospital & Research Centre</div>
+      <div class="hosp-sub">Human Resources Department • Training & Appraisal Management</div>
+    </div>
 
-  <p class="intro">Dear {trainee.name},</p>
-  <p class="intro">This is to inform you that your training period at IQRAA is nearing completion.</p>
+    <div class="title">Completion of Training Period</div>
 
-  <div class="info-box">
-    Your training period will be completed on <strong>{end_str}</strong>. As part of the training completion process, your performance during the training period will be reviewed and assessed by the concerned Department Head.
-  </div>
+    <p class="intro">Dear <strong>{trainee.name}</strong>,</p>
+    <p class="intro">This is to inform you that your training period at IQRAA is nearing completion.</p>
 
-  <p class="intro">You are requested to contact the concerned Department Head for further proceedings regarding the completion of your training.</p>
-  <p class="intro">For any queries or concerns, please contact the HR Department at Extension 252.</p>
-  <p class="intro">Thank you for your cooperation.</p>
+    <div class="highlight-box">
+      Your training period will be completed on <strong>{end_str}</strong>. As part of the training completion process, your performance during the training period will be reviewed and assessed by the concerned Department Head.
+    </div>
 
-  <div class="footer">
-    <strong>HR Dept.</strong><br>
-    IQRAA International Hospital & Research Centre
+    <p class="intro">You are requested to contact the concerned Department Head for further proceedings regarding the completion of your training.</p>
+    <p class="intro">For any queries or concerns, please contact the HR Department at Extension 252.</p>
+    <p class="intro">Thank you for your cooperation.</p>
+
+    <div class="footer">
+      <strong>HR Dept.</strong><br>
+      IQRAA International Hospital & Research Centre
+    </div>
   </div>
 </body>
 </html>
@@ -353,7 +370,7 @@ def send_raw_email(subject, plain_text, html_content, recipients, from_email=Non
         return False, clean_err
 
 
-def send_department_wise_trainee_emails(trainees, is_reminder=False, custom_base_url=None, notify_candidates=False):
+def send_department_wise_trainee_emails(trainees, is_reminder=False, custom_base_url=None, notify_candidates=True):
     """
     Groups trainees by department and sends ONE email per department to the Department Head(s).
     The email contains a consolidated table of all pending trainees in that department.
@@ -472,16 +489,23 @@ def send_department_wise_trainee_emails(trainees, is_reminder=False, custom_base
                     "message": f"Included in consolidated email to Dept Head ({', '.join(dept_emails)})"
                 })
 
-            # Optional candidate notification
-            if notify_candidates and not is_reminder:
+            # Candidate notification - sent at the same time to Candidate Email
+            if notify_candidates:
                 for t in dept_trainees:
                     c_email = (t.email or '').strip()
                     if c_email:
-                        c_subj, c_plain, c_html = build_candidate_email(t)
-                        send_raw_email(c_subj, c_plain, c_html, [c_email])
-                        t.candidate_email_sent = True
-                        t.candidate_email_date = now
-                        t.save(update_fields=['candidate_email_sent', 'candidate_email_date'])
+                        try:
+                            c_subj, c_plain, c_html = build_candidate_email(t)
+                            c_ok, c_msg = send_raw_email(c_subj, c_plain, c_html, [c_email])
+                            if c_ok:
+                                t.candidate_email_sent = True
+                                t.candidate_email_date = now
+                                t.save(update_fields=['candidate_email_sent', 'candidate_email_date'])
+                                logger.info(f"Sent training completion reminder email to candidate {t.name} ({c_email})")
+                            else:
+                                logger.warning(f"Failed to send candidate email to {c_email}: {c_msg}")
+                        except Exception as c_err:
+                            logger.error(f"Error sending candidate email to {c_email}: {c_err}")
 
             dept_results.append({
                 "department": dept_name,
@@ -603,7 +627,7 @@ def check_and_send_all_due_email_reminders(custom_base_url=None):
     results_detail = []
 
     if due_7day:
-        res_7 = send_department_wise_trainee_emails(due_7day, is_reminder=False, custom_base_url=custom_base_url)
+        res_7 = send_department_wise_trainee_emails(due_7day, is_reminder=False, custom_base_url=custom_base_url, notify_candidates=True)
         total_sent += res_7["sent_staff"]
         total_failed += res_7["failed_staff"]
         combined_dept_results.extend(res_7["department_results"])
@@ -617,7 +641,7 @@ def check_and_send_all_due_email_reminders(custom_base_url=None):
             })
 
     if due_3day:
-        res_3 = send_department_wise_trainee_emails(due_3day, is_reminder=True, custom_base_url=custom_base_url)
+        res_3 = send_department_wise_trainee_emails(due_3day, is_reminder=True, custom_base_url=custom_base_url, notify_candidates=True)
         total_sent += res_3["sent_staff"]
         total_failed += res_3["failed_staff"]
         combined_dept_results.extend(res_3["department_results"])
@@ -629,6 +653,24 @@ def check_and_send_all_due_email_reminders(custom_base_url=None):
                 "status": "Sent" if item["success"] else "Failed",
                 "message": item["message"]
             })
+
+    # Also ensure any trainee who is due (within 7 days) and hasn't received candidate email gets it
+    pending_candidates = [
+        t for t in trainees
+        if t.training_end_date and (t.training_end_date - today).days <= 7 and not t.candidate_email_sent and (t.email or '').strip()
+    ]
+    for t in pending_candidates:
+        c_email = t.email.strip()
+        try:
+            c_subj, c_plain, c_html = build_candidate_email(t)
+            c_ok, c_msg = send_raw_email(c_subj, c_plain, c_html, [c_email])
+            if c_ok:
+                t.candidate_email_sent = True
+                t.candidate_email_date = timezone.now()
+                t.save(update_fields=['candidate_email_sent', 'candidate_email_date'])
+                logger.info(f"Dispatched pending candidate reminder to {t.name} ({c_email})")
+        except Exception as e:
+            logger.error(f"Error sending candidate reminder to {c_email}: {e}")
 
     return {
         "total_eligible": total_eligible,

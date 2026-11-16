@@ -176,3 +176,25 @@ EMAIL_USE_TLS = os.getenv("EMAIL_USE_TLS", "True").lower() in (
 EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER", "HR@IQRAAHOSPITAL.IN")
 EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "")
 EMAIL_TIMEOUT = 10
+
+# Logging configuration
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+        },
+    },
+    "root": {
+        "handlers": ["console"],
+        "level": "INFO",
+    },
+    "loggers": {
+        "django.request": {
+            "handlers": ["console"],
+            "level": "ERROR",
+            "propagate": True,
+        },
+    },
+}
