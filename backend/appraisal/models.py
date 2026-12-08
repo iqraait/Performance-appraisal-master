@@ -1,6 +1,15 @@
+from decimal import Decimal, ROUND_HALF_UP
 from django.db import models
 from django.core.validators import MinValueValidator, MaxValueValidator
 from django.contrib.auth.models import User
+
+
+def round_incentive_amount(amount):
+    """Standard half-up rounding: >= .5 rounds up to next integer, < .5 rounds down."""
+    if amount is None:
+        return 0
+    return int(Decimal(str(round(float(amount), 6))).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
+
 
 class Branch(models.Model):
     name = models.CharField(max_length=100, unique=True)
@@ -10,6 +19,29 @@ class Branch(models.Model):
 
     def __str__(self):
         return self.name
+
+
+class Department(models.Model):
+    name = models.CharField(max_length=150, unique=True, help_text="Hospital Department name (e.g. NURSING, PHARMACY)")
+    code = models.CharField(max_length=50, blank=True, default='', help_text="Optional short code")
+    branch = models.ForeignKey(Branch, on_delete=models.SET_NULL, null=True, blank=True, related_name='departments_master')
+    description = models.TextField(blank=True, default='', help_text="Optional department description")
+    has_authority_approval = models.BooleanField(default=False, help_text="If enabled, all locations in this department require approval by the tagged authority employee")
+    authority_approver_code = models.CharField(max_length=50, blank=True, default='', help_text="Employee Code / Username of tagged Authority Approver")
+    authority_approver_name = models.CharField(max_length=150, blank=True, default='', help_text="Full Name of tagged Authority Approver")
+    authority_approver_user = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='authority_departments')
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['name']
+        verbose_name = "Department"
+        verbose_name_plural = "Departments"
+
+    def __str__(self):
+        auth = f" [Authority: {self.authority_approver_code}]" if self.has_authority_approval and self.authority_approver_code else ""
+        return f"{self.name}{auth}"
 
 
 class DutyLocation(models.Model):
@@ -52,7 +84,8 @@ class Employee(models.Model):
     level = models.CharField(max_length=50, blank=True, default='', help_text="Employee Level for Incentive Level 1, e.g. MAN, SUP, LOW, MID")
     date_of_joining = models.DateField()
     assignment_period = models.CharField(max_length=100)
-    incentive_period = models.ForeignKey('IncentivePeriod', on_delete=models.CASCADE, null=True, blank=True, related_name='employees', help_text="Associated Incentive Period for calculation and reporting")
+    incentive_period = models.ForeignKey('IncentivePeriod', on_delete=models.SET_NULL, null=True, blank=True, related_name='employees', help_text="Current/Latest Incentive Period for calculation and reporting")
+    incentive_periods = models.ManyToManyField('IncentivePeriod', blank=True, related_name='period_employees', help_text="All incentive periods this staff member participates in")
     status = models.CharField(max_length=15, choices=STATUS_CHOICES, default='Active')
     is_trashed = models.BooleanField(default=False, db_index=True, help_text="True if employee is moved to trash")
     trashed_at = models.DateTimeField(null=True, blank=True, help_text="Timestamp when employee was trashed")
@@ -101,6 +134,8 @@ class Appraisal(models.Model):
     submitted_date = models.DateTimeField(auto_now_add=True)
     submitted_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
     status = models.CharField(max_length=20, choices=[('Draft', 'Draft'), ('Approved', 'Approved')], default='Draft')
+    approved_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='approved_appraisals')
+    approved_at = models.DateTimeField(null=True, blank=True)
 
     def calculate_metrics(self):
         # Calculate performance total (max 100)
@@ -392,6 +427,7 @@ class IncentivePeriod(models.Model):
     name = models.CharField(max_length=100, help_text="Incentive period name e.g. Jun, July, Aug")
     months = models.CharField(max_length=200, blank=True, default='', help_text="Included months e.g. June, July, August")
     cutoff_date = models.DateField(help_text="Cut-off date to calculate staff experience from joining date")
+    min_eligibility_marks = models.FloatField(default=0.0, help_text="Minimum appraisal marks (out of 100) required to be eligible for final incentive report")
     is_active = models.BooleanField(default=True, help_text="Active period status")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -411,12 +447,22 @@ class IncentivePeriod(models.Model):
         super().save(*args, **kwargs)
 
     def delete(self, *args, **kwargs):
-        # When an incentive period is deleted, delete all employees in Employee Master for this period and branch
+        # Safely remove this period from employees; only delete employees exclusively in this period
         from .models import Employee, Appraisal, IncentiveRecord
-        emp_filter = models.Q(incentive_period=self) | models.Q(assignment_period__iexact=self.name) | models.Q(assignment_period__iexact=self.months)
+        emp_filter = models.Q(incentive_period=self) | models.Q(incentive_periods=self) | models.Q(assignment_period__iexact=self.name) | models.Q(assignment_period__iexact=self.months)
         if self.branch:
             emp_filter = emp_filter & models.Q(branch=self.branch)
-        Employee.objects.filter(emp_filter).delete()
+        for emp in Employee.objects.filter(emp_filter).distinct():
+            emp.incentive_periods.remove(self)
+            remaining = emp.incentive_periods.all()
+            if remaining.exists():
+                if emp.incentive_period_id == self.id:
+                    latest_p = remaining.order_by('-cutoff_date', '-id').first()
+                    emp.incentive_period = latest_p
+                    emp.assignment_period = latest_p.name if latest_p else ''
+                    emp.save(update_fields=['incentive_period', 'assignment_period'])
+            else:
+                emp.delete()
 
         app_filter = models.Q(assignment_period__iexact=self.name) | models.Q(assignment_period__iexact=self.months)
         if self.branch:
@@ -424,7 +470,6 @@ class IncentivePeriod(models.Model):
         Appraisal.objects.filter(app_filter).delete()
 
         IncentiveRecord.objects.filter(period=self).delete()
-        # Department admins, locations, and users remain 100% untouched
         super().delete(*args, **kwargs)
 
     def __str__(self):
@@ -538,7 +583,7 @@ class IncentiveRecord(models.Model):
 
     def calculate(self):
         self.total_unit_score = round(float(self.level_1_score or 0) + float(self.level_2_score or 0) + float(self.level_3_score or 0), 2)
-        self.final_incentive_amount = round(self.total_unit_score * float(self.division_rate or 0), 2)
+        self.final_incentive_amount = float(round_incentive_amount(self.total_unit_score * float(self.division_rate or 0)))
 
     def save(self, *args, **kwargs):
         self.calculate()

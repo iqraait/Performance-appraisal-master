@@ -43,8 +43,11 @@ export default function IncentiveMaster({ token, user, selectedBranch }) {
     year: new Date().getFullYear(), 
     months: '', 
     cutoff_date: '', 
+    min_eligibility_marks: 0,
     is_active: false 
   });
+  const [quickMinMarks, setQuickMinMarks] = useState('');
+  const [savingQuickMinMarks, setSavingQuickMinMarks] = useState(false);
 
   const [isDivisionModalOpen, setIsDivisionModalOpen] = useState(false);
   const [divisionForm, setDivisionForm] = useState({ id: null, division_name: '', rate: 0 });
@@ -72,6 +75,10 @@ export default function IncentiveMaster({ token, user, selectedBranch }) {
       if (resPeriods.ok) {
         const data = await resPeriods.json();
         setPeriods(data);
+        const activeP = data.find(p => p.is_active) || data[0];
+        if (activeP) {
+          setQuickMinMarks(activeP.min_eligibility_marks ?? 0);
+        }
       }
 
       // Divisions
@@ -137,7 +144,7 @@ export default function IncentiveMaster({ token, user, selectedBranch }) {
       if (res.ok) {
         triggerToast(periodForm.id ? 'Period updated successfully' : 'Period created successfully');
         setIsPeriodModalOpen(false);
-        setPeriodForm({ id: null, name: '', year: new Date().getFullYear(), months: '', cutoff_date: '', is_active: false });
+        setPeriodForm({ id: null, name: '', year: new Date().getFullYear(), months: '', cutoff_date: '', min_eligibility_marks: 0, is_active: false });
         fetchData();
       } else {
         const err = await res.json();
@@ -145,6 +152,33 @@ export default function IncentiveMaster({ token, user, selectedBranch }) {
       }
     } catch (err) {
       triggerToast('Network error while saving period', 'error');
+    }
+  };
+
+  const handleSaveQuickMinMarks = async () => {
+    const activeP = periods.find(p => p.is_active) || periods[0];
+    if (!activeP) {
+      triggerToast('Create an incentive period first to set minimum eligibility mark.', 'error');
+      return;
+    }
+    const numVal = Math.max(0, Math.min(100, Number(quickMinMarks) || 0));
+    setSavingQuickMinMarks(true);
+    try {
+      const res = await fetch(`http://${window.location.hostname}:8000/api/incentives/periods/${activeP.id}/`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Token ${token}` },
+        body: JSON.stringify({ min_eligibility_marks: numVal })
+      });
+      if (res.ok) {
+        triggerToast(`Minimum incentive eligibility mark set to ${numVal} / 100 (${((numVal * 3) / 100).toFixed(2)} / 3.00) for ${activeP.name}`);
+        fetchData();
+      } else {
+        triggerToast('Failed to update minimum eligibility mark', 'error');
+      }
+    } catch (err) {
+      triggerToast('Error updating minimum eligibility mark', 'error');
+    } finally {
+      setSavingQuickMinMarks(false);
     }
   };
 
@@ -443,6 +477,54 @@ export default function IncentiveMaster({ token, user, selectedBranch }) {
         </div>
       </div>
 
+      {/* Minimum Incentive Eligibility Mark Card (Req 10) */}
+      {periods.length > 0 && (() => {
+        const activeP = periods.find(p => p.is_active) || periods[0];
+        const minVal = Number(quickMinMarks) || 0;
+        const equivScore = ((minVal * 3) / 100).toFixed(2);
+        return (
+          <div className="card" style={{ padding: '16px 20px', marginBottom: '20px', backgroundColor: '#fffbeb', borderColor: '#fde68a', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '16px' }}>
+            <div style={{ flex: 1, minWidth: '260px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 700, fontSize: '14px', color: '#92400e' }}>
+                <ShieldCheck size={18} color="#d97706" />
+                <span>Minimum Incentive Eligibility Mark ({activeP.name})</span>
+              </div>
+              <p style={{ margin: '4px 0 0', fontSize: '12px', color: '#78350f' }}>
+                Assessors can still submit any score (a warning prompt appears before saving), but staff scoring below this minimum mark will NOT appear in the final Incentive Report. Set to <strong>0</strong> to disable.
+              </p>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <input
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="1"
+                  className="form-control"
+                  value={quickMinMarks}
+                  onChange={(e) => setQuickMinMarks(e.target.value)}
+                  style={{ width: '90px', fontWeight: 700, textAlign: 'center', backgroundColor: '#ffffff', color: '#0f172a', borderColor: '#f59e0b' }}
+                />
+                <span style={{ fontSize: '12px', fontWeight: 700, color: '#92400e' }}>/ 100 marks</span>
+              </div>
+              <span style={{ fontSize: '12px', padding: '4px 10px', borderRadius: '12px', backgroundColor: '#fef3c7', color: '#92400e', fontWeight: 700, border: '1px solid #fcd34d' }}>
+                = {equivScore} / 3.00 Score
+              </span>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={handleSaveQuickMinMarks}
+                disabled={savingQuickMinMarks}
+                style={{ backgroundColor: '#d97706', borderColor: '#d97706', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+              >
+                <Save size={14} />
+                <span>{savingQuickMinMarks ? 'Saving...' : 'Save Min Mark'}</span>
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Tabs Bar */}
       <div className="tab-container" style={{ marginBottom: '24px', display: 'flex', gap: '8px', borderBottom: '1px solid var(--border-color)', paddingBottom: '4px' }}>
         <button
@@ -504,6 +586,7 @@ export default function IncentiveMaster({ token, user, selectedBranch }) {
                   year: yr, 
                   months: '', 
                   cutoff_date: `${yr}-12-31`, 
+                  min_eligibility_marks: 0,
                   is_active: periods.filter(p => p.is_active).length === 0 
                 });
                 setIsPeriodModalOpen(true);
@@ -522,6 +605,7 @@ export default function IncentiveMaster({ token, user, selectedBranch }) {
                   <th>Period Name</th>
                   <th>Covered Months & Year</th>
                   <th>Experience Cut-Off Date</th>
+                  <th>Min Eligibility Mark</th>
                   <th>Current Active (Max 1)</th>
                   <th>Created Date</th>
                   <th>Actions</th>
@@ -547,6 +631,15 @@ export default function IncentiveMaster({ token, user, selectedBranch }) {
                       ) : '-'}
                     </td>
                     <td style={{ fontWeight: '600', color: 'var(--accent)' }}>{p.cutoff_date}</td>
+                    <td>
+                      {Number(p.min_eligibility_marks || 0) > 0 ? (
+                        <span style={{ padding: '2px 8px', borderRadius: '6px', backgroundColor: '#fef3c7', color: '#92400e', fontSize: '12px', fontWeight: '700' }}>
+                          {p.min_eligibility_marks} / 100 ({((Number(p.min_eligibility_marks) * 3) / 100).toFixed(2)} / 3.0)
+                        </span>
+                      ) : (
+                        <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>No Minimum</span>
+                      )}
+                    </td>
                     <td>
                       {p.is_active ? (
                         <span style={{ 
@@ -593,6 +686,7 @@ export default function IncentiveMaster({ token, user, selectedBranch }) {
                               year: yr, 
                               months: p.months, 
                               cutoff_date: p.cutoff_date, 
+                              min_eligibility_marks: p.min_eligibility_marks ?? 0,
                               is_active: p.is_active 
                             });
                             setIsPeriodModalOpen(true);
@@ -1035,6 +1129,28 @@ export default function IncentiveMaster({ token, user, selectedBranch }) {
                 />
                 <small style={{ color: 'var(--text-muted)', fontSize: '11px', marginTop: '4px', display: 'block' }}>
                   Experience for this cycle will be calculated from Joining Date till this Cut-off Date.
+                </small>
+              </div>
+
+              <div className="form-group">
+                <label className="form-label">Minimum Incentive Eligibility Mark (out of 100)</label>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="1"
+                    className="form-control"
+                    value={periodForm.min_eligibility_marks ?? 0}
+                    onChange={(e) => setPeriodForm({ ...periodForm, min_eligibility_marks: Number(e.target.value) || 0 })}
+                    style={{ maxWidth: '140px', fontWeight: 700 }}
+                  />
+                  <span style={{ fontSize: '12px', color: '#92400e', fontWeight: 600 }}>
+                    Equivalent Score: {(((Number(periodForm.min_eligibility_marks) || 0) * 3) / 100).toFixed(2)} / 3.00
+                  </span>
+                </div>
+                <small style={{ color: 'var(--text-muted)', fontSize: '11px', marginTop: '4px', display: 'block' }}>
+                  Staff below this mark can still be assessed (with a warning prompt) but will be excluded from the final Incentive Payout Report. Leave 0 for no minimum.
                 </small>
               </div>
 

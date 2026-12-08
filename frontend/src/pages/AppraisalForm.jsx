@@ -17,9 +17,13 @@ import {
   Info,
   ChevronDown,
   TrendingUp,
-  TrendingDown
+  TrendingDown,
+  Eye,
+  X,
+  ShieldCheck
 } from 'lucide-react';
 import iqraaLogo from '../assets/iqraa-logo.png';
+import PaginationBar from '../components/PaginationBar';
 
 export default function AppraisalForm({ token, user, selectedBranch }) {
   const routeLocation = useLocation();
@@ -98,6 +102,18 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
   // Historical appraisals for the employee currently loaded in evaluation form
   const [empHistory, setEmpHistory] = useState([]);
   const [loadingEmpHistory, setLoadingEmpHistory] = useState(false);
+  // Read-only PDF Popup Modal for viewing previous filled appraisal form (Req 3)
+  const [previewPrevAppraisal, setPreviewPrevAppraisal] = useState(null);
+
+  // Minimum Eligibility Mark Warning Modal before save (Req 10)
+  const [minEligibilityMarks, setMinEligibilityMarks] = useState(0);
+  const [showMinMarkWarning, setShowMinMarkWarning] = useState(false);
+
+  // Multiple Approval selection & Pagination for My Appraisals (Req 6 & Req 2)
+  const [selectedApproveIds, setSelectedApproveIds] = useState(new Set());
+  const [bulkApproving, setBulkApproving] = useState(false);
+  const [myAppraisalsPage, setMyAppraisalsPage] = useState(1);
+  const [myAppraisalsPageSize, setMyAppraisalsPageSize] = useState(10);
 
   // Cascading dropdown states for public landing access
   const [allEmployees, setAllEmployees] = useState([]);
@@ -127,11 +143,12 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
     setTimeout(() => setToast(null), 4000);
   };
 
-  // Load incentive periods
+  // Load incentive periods (branch-aware)
   useEffect(() => {
     const fetchPeriods = async () => {
       try {
-        const res = await fetch(`http://${window.location.hostname}:8000/api/incentives/periods/`, {
+        const bq = selectedBranch ? `?branch=${encodeURIComponent(selectedBranch)}` : '';
+        const res = await fetch(`http://${window.location.hostname}:8000/api/incentives/periods/${bq}`, {
           headers: token ? { 'Authorization': `Token ${token}` } : {}
         });
         if (res.ok) {
@@ -140,6 +157,7 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
           const active = data.find(p => p.is_active);
           if (active) {
             setAssignmentPeriod(prev => (!prev || prev === 'Annual' || prev === 'Monthly' || prev === 'Quarterly' || prev === 'Semi-Annual' ? active.name : prev));
+            setMinEligibilityMarks(Number(active.min_eligibility_marks || 0));
           }
         }
       } catch (err) {
@@ -147,7 +165,7 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
       }
     };
     fetchPeriods();
-  }, [token]);
+  }, [token, selectedBranch]);
 
   // Load department -> locations mapping from metadata
   const [metaDepartments, setMetaDepartments] = useState([]);
@@ -203,24 +221,14 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
   }, [routeLocation.search, user, selectedBranch]);
   
 
-  // Pre-select department for Department Admin if they have assigned departments
-  useEffect(() => {
-    if (user && user.role === 'department_admin' && Array.isArray(user.departments) && user.departments.length > 0 && !selectedDept) {
-      const defaultDept = user.departments[0];
-      setSelectedDept(defaultDept);
-      setDeptQuery(defaultDept);
-    }
-  }, [user, selectedDept]);
+  // Location-based tagging (Req 8): Do NOT force department pre-selection for location-tagged department admins
 
-  // Location dropdown: by default nothing selected for department admin with multiple locations,
-  // allowing them to click and choose from the dropdown as requested.
-
-  // Load active employees list for the cascading dropdown selection flow
+  // Load active employees list strictly for the active appraisal period (Req 5)
   useEffect(() => {
     const loadAllEmployees = async () => {
       setLoadingEmployees(true);
       try {
-        const response = await fetch(`http://${window.location.hostname}:8000/api/employees/?status=Active&branch=${encodeURIComponent(selectedBranch || '')}`, {
+        const response = await fetch(`http://${window.location.hostname}:8000/api/employees/?status=Active&period=active&branch=${encodeURIComponent(selectedBranch || '')}`, {
           headers: token ? { 'Authorization': `Token ${token}` } : {}
         });
         if (response.ok) {
@@ -276,10 +284,14 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
           existingRestricted: data.scope_existing_restricted !== undefined ? data.scope_existing_restricted : (useLocCount ? data.location_existing_ab : (data.department_existing_ab || 0)),
           originalAppraisalScore: null
         });
+        if (data.min_eligibility_marks !== undefined && data.min_eligibility_marks !== null) {
+          setMinEligibilityMarks(Number(data.min_eligibility_marks));
+        }
         
         triggerToast('Employee details fetched successfully!');
         fetchMySubmissions(code);
         fetchEmployeeHistory(code);
+        fetchExistingAppraisal(code, validPeriod);
         setValidationErrors(prev => ({ ...prev, employee: null }));
       } else {
         triggerToast(data.error || 'Employee not found', 'error');
@@ -377,10 +389,12 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
       });
       if (response.ok) {
         const data = await response.json();
-        const existing = data.find(sub => 
-          sub.assignment_period === period || 
-          (activeName && sub.assignment_period === activeName)
-        ) || (data.length > 0 ? data[0] : null);
+        // Req 3: ONLY load an existing draft if it matches the CURRENT active/selected period!
+        // Never pre-fill a previous period's scores into the new evaluation form.
+        const existing = (Array.isArray(data) ? data : []).find(sub => 
+          (period && sub.assignment_period && sub.assignment_period.trim().toLowerCase() === period.trim().toLowerCase()) ||
+          (activeName && sub.assignment_period && sub.assignment_period.trim().toLowerCase() === activeName.trim().toLowerCase())
+        ) || null;
         if (existing) {
           setEditingAppraisalId(existing.id);
           setAssignmentPeriod(existing.assignment_period || activeName || 'July -- Sep');
@@ -398,12 +412,10 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
             protocol_violation: 0,
             written_warning: 0
           });
-          if (existing.rating) {
-            setLocationStats(prev => ({
-              ...prev,
-              originalAppraisalRating: existing.rating
-            }));
-          }
+          setDepartmentStats(prev => ({
+            ...prev,
+            originalAppraisalScore: existing.final_score
+          }));
         } else {
           setEditingAppraisalId(null);
           setScores({
@@ -545,21 +557,8 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
     return { isValid, errors };
   };
 
-  const handleFormSubmit = async (e) => {
-    e.preventDefault();
-
-    const { isValid, errors } = validateForm();
-    if (!isValid) {
-      const errMsg = errors.ratingLimit || 'Please correct validation errors on the form.';
-      triggerToast(errMsg, 'error');
-      return;
-    }
-
-    if (user && user.role === 'department_admin' && String(employeeCode).trim().toLowerCase() === String(user.username).trim().toLowerCase()) {
-      triggerToast('Self-appraisal is not permitted. You cannot submit an appraisal for yourself.', 'error');
-      return;
-    }
-
+  const executeAppraisalSave = async () => {
+    setShowMinMarkWarning(false);
     setSubmitting(true);
     try {
       const payload = {
@@ -644,6 +643,32 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
     }
   };
 
+  const handleFormSubmit = async (e) => {
+    e.preventDefault();
+
+    const { isValid, errors } = validateForm();
+    if (!isValid) {
+      const errMsg = errors.ratingLimit || 'Please correct validation errors on the form.';
+      triggerToast(errMsg, 'error');
+      return;
+    }
+
+    if (user && user.role === 'department_admin' && String(employeeCode).trim().toLowerCase() === String(user.username).trim().toLowerCase()) {
+      triggerToast('Self-appraisal is not permitted. You cannot submit an appraisal for yourself.', 'error');
+      return;
+    }
+
+    // Req 10: Check Minimum Incentive Eligibility Mark — warn (do NOT block!) before saving
+    const effectiveMinMarks = Number(minEligibilityMarks || (activePeriodObj ? activePeriodObj.min_eligibility_marks : 0) || 0);
+    if (effectiveMinMarks > 0 && marksObtained < effectiveMinMarks) {
+      setMinEligibilityMarks(effectiveMinMarks);
+      setShowMinMarkWarning(true);
+      return;
+    }
+
+    await executeAppraisalSave();
+  };
+
   const handleEditDraft = async (appraisal) => {
     if (appraisal.status === 'Approved') {
       triggerToast('Approved appraisals are locked and cannot be edited.', 'error');
@@ -706,14 +731,54 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
           ...(token ? { 'Authorization': `Token ${token}` } : {})
         }
       });
+      const data = await response.json().catch(() => ({}));
       if (response.ok) {
         triggerToast('Appraisal approved and locked successfully!');
+        setSelectedApproveIds(prev => {
+          const next = new Set(prev);
+          next.delete(appraisalId);
+          return next;
+        });
         fetchMySubmissions(employeeCode);
       } else {
-        triggerToast('Failed to approve appraisal.', 'error');
+        triggerToast(data.detail || data.error || 'Failed to approve appraisal.', 'error');
       }
     } catch (err) {
       triggerToast('Connection error during approval.', 'error');
+    }
+  };
+
+  // Multiple Approval handler in My Appraisals (Req 6)
+  const handleBulkApprove = async () => {
+    const ids = Array.from(selectedApproveIds);
+    if (ids.length === 0) {
+      triggerToast('Please select at least one Draft appraisal to approve.', 'error');
+      return;
+    }
+    if (!window.confirm(`Approve and lock ${ids.length} selected appraisal(s)? Once approved, they can no longer be edited.`)) return;
+
+    setBulkApproving(true);
+    try {
+      const response = await fetch(`http://${window.location.hostname}:8000/api/appraisals/bulk-approve/`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { 'Authorization': `Token ${token}` } : {})
+        },
+        body: JSON.stringify({ appraisal_ids: ids })
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.ok) {
+        triggerToast(data.message || `Approved ${ids.length} appraisal(s) successfully!`);
+        setSelectedApproveIds(new Set());
+        fetchMySubmissions(employeeCode);
+      } else {
+        triggerToast(data.error || data.detail || 'Failed to bulk approve appraisals.', 'error');
+      }
+    } catch (err) {
+      triggerToast('Connection error during bulk approval.', 'error');
+    } finally {
+      setBulkApproving(false);
     }
   };
 
@@ -806,15 +871,13 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
   const textDark = 'var(--text-main)';
   const textMedium = 'var(--text-muted)';
 
-  // Filter lists for cascading dropdown selectors
+  // Filter lists for cascading dropdown selectors (Req 8: Location-only tagging, no department dependency!)
   const isDeptAdmin = Boolean(user && user.role === 'department_admin');
   const adminDepts = (isDeptAdmin && Array.isArray(user.departments))
     ? user.departments
     : [];
   const empDepts = [...new Set(allEmployees.flatMap(e => (e.department || '').split(',').map(s => s.trim())))].filter(Boolean);
-  const departmentsList = isDeptAdmin
-    ? [...new Set(adminDepts)].sort()
-    : [...new Set([...adminDepts, ...empDepts])].sort();
+  const departmentsList = [...new Set([...adminDepts, ...empDepts])].sort();
   const filteredDepartmentsList = departmentsList.filter(d => 
     d.toLowerCase().includes(deptQuery.toLowerCase())
   );
@@ -822,19 +885,16 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
   const adminLocs = (isDeptAdmin && Array.isArray(user.locations))
     ? user.locations
     : [];
-  const empLocs = selectedDept
-    ? [...new Set(
-        allEmployees
-          .filter(e => (e.department || '').split(',').map(s => s.trim().toLowerCase()).includes(selectedDept.trim().toLowerCase()))
-          .flatMap(e => (e.location || '').split(',').map(s => s.trim()))
-      )].filter(Boolean)
-    : [];
+  const empLocs = [...new Set(
+    allEmployees
+      .filter(e => !selectedDept || (e.department || '').split(',').map(s => s.trim().toLowerCase()).includes(selectedDept.trim().toLowerCase()))
+      .flatMap(e => (e.location || '').split(',').map(s => s.trim()))
+  )].filter(Boolean);
   const metaDeptLocs = (metaLocationsMap && selectedDept && metaLocationsMap[selectedDept]) || [];
   
-  // For department admin logins, strictly only show the locations tagged in their admin login.
-  // If no locations are tagged, show [] (empty) so untagged admins see nothing.
+  // For department admin logins with tagged locations, show their tagged locations (plus locations of any authority departments).
   const locationsList = isDeptAdmin
-    ? [...new Set(adminLocs)].sort()
+    ? [...new Set([...adminLocs, ...empLocs])].sort()
     : [...new Set([...empLocs, ...metaDeptLocs, ...adminLocs])].sort();
 
   const filteredLocationsList = locationsList.filter(l => 
@@ -844,17 +904,19 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
   const adminBranches = (isDeptAdmin && Array.isArray(user.branches))
     ? user.branches
     : [];
-  const hasBranchAccess = !isDeptAdmin || (adminBranches.length > 0 && (!selectedBranch || adminBranches.includes(selectedBranch)));
+  const hasBranchAccess = !isDeptAdmin || adminBranches.length === 0 || !selectedBranch || adminBranches.includes(selectedBranch);
 
   const loggedInCode = (user && user.username) ? String(user.username).trim().toLowerCase() : '';
   const normalizeLoc = (str) => (str || '').replace(/^na[\\/]+/i, '').trim().toLowerCase();
 
-  const filteredEmployeesList = (selectedDept && hasBranchAccess)
+  // Req 8: Filter employees by Location (no department dependency required!) or optional Department
+  const filteredEmployeesList = ((selectedLoc || selectedDept || isDeptAdmin) && hasBranchAccess)
     ? allEmployees
         .filter(e => {
-          const depts = (e.department || '').split(',').map(s => s.trim().toLowerCase());
-          if (!depts.includes(selectedDept.trim().toLowerCase())) return false;
-          
+          if (selectedDept) {
+            const depts = (e.department || '').split(',').map(s => s.trim().toLowerCase());
+            if (!depts.includes(selectedDept.trim().toLowerCase())) return false;
+          }
           if (selectedLoc) {
             const selRaw = selectedLoc.trim().toLowerCase();
             const selClean = normalizeLoc(selectedLoc);
@@ -995,15 +1057,107 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
             ) : (
               <>
                 <div className="form-group" style={{ textAlign: 'left', marginBottom: 0, position: 'relative' }}>
-                  <label className="form-label" style={{ color: textMedium, fontSize: '12px', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Department</label>
+                  <label className="form-label" style={{ color: textMedium, fontSize: '12px', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Duty Location</label>
                   <div style={{ position: 'relative' }}>
                     <input
                       type="text"
                       className="form-control"
-                      placeholder="Type or select department..."
+                      placeholder={
+                        locationsList.length === 0
+                          ? "No locations available"
+                          : "Type or select duty location..."
+                      }
+                      value={locQuery}
+                      onChange={(e) => {
+                        setLocQuery(e.target.value);
+                        if (!e.target.value.trim()) setSelectedLoc('');
+                        setShowLocDropdown(true);
+                      }}
+                      onFocus={() => setShowLocDropdown(true)}
+                      onClick={() => setShowLocDropdown(true)}
+                      onBlur={() => {
+                        setTimeout(() => {
+                          setLocQuery(selectedLoc || '');
+                          setShowLocDropdown(false);
+                        }, 200);
+                      }}
+                      style={{ fontSize: '13px', padding: '8px 36px 8px 12px', color: '#000000', backgroundColor: '#ffffff', borderColor: borderLight, cursor: 'pointer' }}
+                    />
+                    <ChevronDown size={16} onClick={() => setShowLocDropdown(prev => !prev)} style={{ position: 'absolute', right: '12px', top: '50%', transform: 'translateY(-50%)', color: textMedium, cursor: 'pointer' }} />
+                  </div>
+                  {showLocDropdown && (
+                    <div style={{
+                      position: 'absolute',
+                      top: '100%',
+                      left: 0,
+                      right: 0,
+                      backgroundColor: '#ffffff',
+                      border: `1px solid ${borderLight}`,
+                      borderRadius: '6px',
+                      boxShadow: '0 4px 12px rgba(0,0,0,0.1)',
+                      maxHeight: '200px',
+                      overflowY: 'auto',
+                      zIndex: 1000,
+                      marginTop: '4px'
+                    }}>
+                      {selectedLoc && (
+                        <div
+                          onMouseDown={() => {
+                            setSelectedLoc('');
+                            setLocQuery('');
+                            setShowLocDropdown(false);
+                            setSelectedEmpCode('');
+                            setEmpQuery('');
+                          }}
+                          style={{ padding: '8px 12px', cursor: 'pointer', fontSize: '12px', color: '#64748b', borderBottom: `1px solid ${borderLight}` }}
+                        >
+                          All Assigned Locations
+                        </div>
+                      )}
+                      {filteredLocationsList.length > 0 ? (
+                        filteredLocationsList.map(l => (
+                          <div
+                            key={l}
+                            onMouseDown={() => {
+                              setSelectedLoc(l);
+                              setLocQuery(l);
+                              setShowLocDropdown(false);
+                              setSelectedEmpCode('');
+                              setEmpQuery('');
+                            }}
+                            style={{
+                              padding: '10px 12px',
+                              cursor: 'pointer',
+                              fontSize: '13px',
+                              color: '#000000',
+                              backgroundColor: selectedLoc === l ? lightBlueBg : 'transparent',
+                              transition: 'background-color 0.1s ease',
+                              textAlign: 'left'
+                            }}
+                          >
+                            {l}
+                          </div>
+                        ))
+                      ) : (
+                        <div style={{ padding: '10px 12px', fontSize: '13px', color: textMedium, textAlign: 'left' }}>
+                          No locations found
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="form-group" style={{ textAlign: 'left', marginBottom: 0, position: 'relative' }}>
+                  <label className="form-label" style={{ color: textMedium, fontSize: '12px', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Department (Optional)</label>
+                  <div style={{ position: 'relative' }}>
+                    <input
+                      type="text"
+                      className="form-control"
+                      placeholder="All Departments (optional filter)..."
                       value={deptQuery}
                       onChange={(e) => {
                         setDeptQuery(e.target.value);
+                        if (!e.target.value.trim()) setSelectedDept('');
                         setShowDeptDropdown(true);
                       }}
                       onFocus={() => setShowDeptDropdown(true)}
@@ -1032,6 +1186,20 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
                       zIndex: 1000,
                       marginTop: '4px'
                     }}>
+                      {selectedDept && (
+                        <div
+                          onMouseDown={() => {
+                            setSelectedDept('');
+                            setDeptQuery('');
+                            setShowDeptDropdown(false);
+                            setSelectedEmpCode('');
+                            setEmpQuery('');
+                          }}
+                          style={{ padding: '8px 12px', cursor: 'pointer', fontSize: '12px', color: '#64748b', borderBottom: `1px solid ${borderLight}` }}
+                        >
+                          All Departments
+                        </div>
+                      )}
                       {filteredDepartmentsList.length > 0 ? (
                         filteredDepartmentsList.map(d => (
                           <div
@@ -1040,8 +1208,6 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
                               setSelectedDept(d);
                               setDeptQuery(d);
                               setShowDeptDropdown(false);
-                              setSelectedLoc('');
-                              setLocQuery('');
                               setSelectedEmpCode('');
                               setEmpQuery('');
                             }}
@@ -1060,86 +1226,7 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
                         ))
                       ) : (
                         <div style={{ padding: '10px 12px', fontSize: '13px', color: textMedium, textAlign: 'left' }}>
-                          {isDeptAdmin && adminDepts.length === 0 ? 'No departments assigned to your account' : 'No departments found'}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                <div className="form-group" style={{ textAlign: 'left', marginBottom: 0, position: 'relative' }}>
-                  <label className="form-label" style={{ color: textMedium, fontSize: '12px', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Location</label>
-                  <div style={{ position: 'relative' }}>
-                    <input
-                      type="text"
-                      className="form-control"
-                      placeholder={
-                        isDeptAdmin && adminLocs.length === 0
-                          ? "No locations assigned to your account"
-                          : selectedDept
-                            ? "Type or select location..."
-                            : "Select department first"
-                      }
-                      value={locQuery}
-                      onChange={(e) => {
-                        setLocQuery(e.target.value);
-                        setShowLocDropdown(true);
-                      }}
-                      onFocus={() => { if (selectedDept) setShowLocDropdown(true); }}
-                      onClick={() => { if (selectedDept) setShowLocDropdown(true); }}
-                      onBlur={() => {
-                        setTimeout(() => {
-                          setLocQuery(selectedLoc || '');
-                          setShowLocDropdown(false);
-                        }, 200);
-                      }}
-                      disabled={!selectedDept || (isDeptAdmin && adminLocs.length === 0)}
-                      style={{ fontSize: '13px', padding: '8px 36px 8px 12px', color: '#000000', backgroundColor: selectedDept && (!isDeptAdmin || adminLocs.length > 0) ? '#ffffff' : '#f1f5f9', borderColor: borderLight, cursor: selectedDept ? 'pointer' : 'default' }}
-                    />
-                    <ChevronDown size={16} onClick={() => { if (selectedDept && (!isDeptAdmin || adminLocs.length > 0)) setShowLocDropdown(prev => !prev); }} style={{ position: 'absolute', right: '12px', top: '50%', transform: 'translateY(-50%)', color: textMedium, cursor: 'pointer' }} />
-                  </div>
-                  {showLocDropdown && selectedDept && (
-                    <div style={{
-                      position: 'absolute',
-                      top: '100%',
-                      left: 0,
-                      right: 0,
-                      backgroundColor: '#ffffff',
-                      border: `1px solid ${borderLight}`,
-                      borderRadius: '6px',
-                      boxShadow: '0 4px 12px rgba(0,0,0,0.1)',
-                      maxHeight: '200px',
-                      overflowY: 'auto',
-                      zIndex: 1000,
-                      marginTop: '4px'
-                    }}>
-                      {filteredLocationsList.length > 0 ? (
-                        filteredLocationsList.map(l => (
-                          <div
-                            key={l}
-                            onMouseDown={() => {
-                              setSelectedLoc(l);
-                              setLocQuery(l);
-                              setShowLocDropdown(false);
-                              setSelectedEmpCode('');
-                              setEmpQuery('');
-                            }}
-                            style={{
-                              padding: '10px 12px',
-                              cursor: 'pointer',
-                              fontSize: '13px',
-                              color: '#000000',
-                              backgroundColor: selectedLoc === l ? lightBlueBg : 'transparent',
-                              transition: 'background-color 0.1s ease',
-                              textAlign: 'left'
-                            }}
-                          >
-                            {l}
-                          </div>
-                        ))
-                      ) : (
-                        <div style={{ padding: '10px 12px', fontSize: '13px', color: textMedium, textAlign: 'left' }}>
-                          {isDeptAdmin && adminLocs.length === 0 ? 'No locations assigned to your account' : 'No locations found'}
+                          No departments found
                         </div>
                       )}
                     </div>
@@ -1152,13 +1239,13 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
                     <input
                       type="text"
                       className="form-control"
-                      placeholder={selectedDept ? "Type to search by code or name..." : "Select department first"}
+                      placeholder={(selectedLoc || selectedDept || isDeptAdmin) ? "Type to search by code or name..." : "Select location (or department) first"}
                       value={empQuery}
                       onChange={(e) => {
                         setEmpQuery(e.target.value);
                         setShowEmpDropdown(true);
                       }}
-                      onFocus={() => { if (selectedDept) setShowEmpDropdown(true); }}
+                      onFocus={() => { if (selectedLoc || selectedDept || isDeptAdmin) setShowEmpDropdown(true); }}
                       onBlur={() => {
                         setTimeout(() => {
                           const chosenEmp = filteredEmployeesList.find(e => e.employee_code === selectedEmpCode);
@@ -1166,12 +1253,12 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
                           setShowEmpDropdown(false);
                         }, 200);
                       }}
-                      disabled={!selectedDept}
-                      style={{ fontSize: '13px', padding: '8px 36px 8px 12px', color: '#000000', backgroundColor: selectedDept ? '#ffffff' : '#f1f5f9', borderColor: borderLight }}
+                      disabled={!(selectedLoc || selectedDept || isDeptAdmin)}
+                      style={{ fontSize: '13px', padding: '8px 36px 8px 12px', color: '#000000', backgroundColor: (selectedLoc || selectedDept || isDeptAdmin) ? '#ffffff' : '#f1f5f9', borderColor: borderLight }}
                     />
                     <ChevronDown size={16} style={{ position: 'absolute', right: '12px', top: '50%', transform: 'translateY(-50%)', color: textMedium, pointerEvents: 'none' }} />
                   </div>
-                  {showEmpDropdown && selectedDept && (
+                  {showEmpDropdown && (selectedLoc || selectedDept || isDeptAdmin) && (
                     <div style={{
                       position: 'absolute',
                       top: '100%',
@@ -1530,6 +1617,71 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
                         )}
                       </div>
 
+                      {/* Previous Appraisal Score Reference + Eye Icon PDF Preview (Req 3) */}
+                      {(() => {
+                        const priorHistory = empHistory.filter(
+                          h => h.id !== editingAppraisalId && (!assignmentPeriod || h.assignment_period !== assignmentPeriod)
+                        );
+                        const latestPrior = priorHistory.length > 0 ? priorHistory[0] : null;
+                        return (
+                          <div style={{ marginTop: '14px', padding: '12px 14px', borderRadius: '8px', backgroundColor: '#f8fafc', border: `1px solid ${latestPrior ? '#cbd5e1' : borderLight}` }}>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
+                              <div>
+                                <div style={{ fontSize: '11px', fontWeight: '700', color: '#475569', textTransform: 'uppercase', letterSpacing: '0.04em', display: 'flex', alignItems: 'center', gap: '5px' }}>
+                                  <History size={13} color={primaryBlue} />
+                                  <span>Last Previous Appraisal Score (Reference Only)</span>
+                                </div>
+                                {latestPrior ? (
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginTop: '6px', flexWrap: 'wrap' }}>
+                                    <span style={{ fontSize: '18px', fontWeight: '800', color: primaryBlue, fontFamily: 'Outfit' }}>
+                                      {Number(latestPrior.final_score || 0).toFixed(2)} <span style={{ fontSize: '12px', fontWeight: '600', color: textMedium }}>/ 3.00</span>
+                                    </span>
+                                    <span style={{ fontSize: '12px', fontWeight: '700', color: '#059669', backgroundColor: '#ecfdf5', padding: '2px 8px', borderRadius: '4px', border: '1px solid #a7f3d0' }}>
+                                      {latestPrior.marks_obtained !== undefined ? `${latestPrior.marks_obtained} / 100` : `${latestPrior.performance_score} pts`}
+                                    </span>
+                                    <span style={{ fontSize: '11px', color: textMedium, fontWeight: '600' }}>
+                                      Period: <strong style={{ color: textDark }}>{latestPrior.assignment_period || 'Previous'}</strong>
+                                    </span>
+                                    {latestPrior.rating && (
+                                      <span style={{ fontSize: '11px', fontWeight: '700', color: '#1e40af', backgroundColor: '#eff6ff', padding: '2px 7px', borderRadius: '4px', border: '1px solid #bfdbfe' }}>
+                                        {latestPrior.rating}
+                                      </span>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <div style={{ fontSize: '12px', color: textMedium, marginTop: '4px', fontStyle: 'italic' }}>
+                                    {loadingEmpHistory ? 'Checking previous score...' : 'No previous period appraisal found for this staff.'}
+                                  </div>
+                                )}
+                              </div>
+                              {latestPrior && (
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewPrevAppraisal(latestPrior)}
+                                  title="View previous filled appraisal form (Read-only PDF preview)"
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '6px',
+                                    padding: '7px 12px',
+                                    borderRadius: '6px',
+                                    border: `1px solid ${primaryBlue}`,
+                                    backgroundColor: '#eff6ff',
+                                    color: primaryBlue,
+                                    fontSize: '12px',
+                                    fontWeight: '700',
+                                    cursor: 'pointer'
+                                  }}
+                                >
+                                  <Eye size={15} />
+                                  <span>View Previous Form</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })()}
+
                       {/* Previous Appraisals & Progress History Widget */}
                       <div style={{ marginTop: '16px', borderTop: `1px solid ${borderLight}`, paddingTop: '14px' }}>
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '10px' }}>
@@ -1550,7 +1702,7 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
                           <>
                             {/* Performance Progress Graph / Comparison Bars */}
                             {(() => {
-                              const previousAppr = empHistory.find(h => h.id !== editingAppraisalId) || empHistory[0];
+                              const previousAppr = empHistory.find(h => h.id !== editingAppraisalId && (!assignmentPeriod || h.assignment_period !== assignmentPeriod)) || empHistory[0];
                               const currentScoreNum = Number(finalScoreFormatted) || 0;
                               const prevScoreNum = Number(previousAppr?.final_score) || 0;
                               const scoreDiff = previousAppr ? Number((currentScoreNum - prevScoreNum).toFixed(2)) : null;
@@ -1641,7 +1793,7 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
                               overflowX: 'auto',
                               backgroundColor: '#ffffff'
                             }}>
-                              <table style={{ width: '100%', fontSize: '11px', borderCollapse: 'collapse', textAlign: 'left', minWidth: '420px' }}>
+                              <table style={{ width: '100%', fontSize: '11px', borderCollapse: 'collapse', textAlign: 'left', minWidth: '460px' }}>
                                 <thead>
                                   <tr style={{ backgroundColor: '#f8fafc', borderBottom: `1px solid ${borderLight}` }}>
                                     <th style={{ padding: '6px 8px', fontWeight: '700', color: textDark }}>Period</th>
@@ -1651,6 +1803,7 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
                                     <th style={{ padding: '6px 8px', fontWeight: '700', color: textDark, textAlign: 'center' }}>Rating Tier</th>
                                     <th style={{ padding: '6px 8px', fontWeight: '700', color: textDark }}>Date</th>
                                     <th style={{ padding: '6px 8px', fontWeight: '700', color: textDark, textAlign: 'center' }}>Progress</th>
+                                    <th style={{ padding: '6px 8px', fontWeight: '700', color: textDark, textAlign: 'center' }}>View</th>
                                   </tr>
                                 </thead>
                                 <tbody>
@@ -1730,6 +1883,26 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
                                           ) : (
                                             <span style={{ color: '#94a3b8', fontSize: '10px', fontStyle: 'italic' }}>Baseline</span>
                                           )}
+                                        </td>
+                                        <td style={{ padding: '6px 8px', textAlign: 'center' }}>
+                                          <button
+                                            type="button"
+                                            onClick={() => setPreviewPrevAppraisal(appr)}
+                                            title="View filled form (Read-only PDF preview)"
+                                            style={{
+                                              display: 'inline-flex',
+                                              alignItems: 'center',
+                                              justifyContent: 'center',
+                                              padding: '4px 7px',
+                                              borderRadius: '4px',
+                                              border: '1px solid #bfdbfe',
+                                              backgroundColor: '#eff6ff',
+                                              color: primaryBlue,
+                                              cursor: 'pointer'
+                                            }}
+                                          >
+                                            <Eye size={13} />
+                                          </button>
                                         </td>
                                       </tr>
                                     );
@@ -2058,8 +2231,20 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
         </form>
       )}
 
-      {activeTab === 'list' && (
-            
+      {activeTab === 'list' && (() => {
+        const approvableSubmissions = mySubmissions.filter(s => s.status === 'Draft' && s.can_approve !== false);
+        const totalMyPages = Math.max(1, Math.ceil(mySubmissions.length / myAppraisalsPageSize));
+        const safeMyPage = Math.min(myAppraisalsPage, totalMyPages);
+        const pagedSubmissions = mySubmissions.slice(
+          (safeMyPage - 1) * myAppraisalsPageSize,
+          safeMyPage * myAppraisalsPageSize
+        );
+        const pageApprovableIds = pagedSubmissions
+          .filter(s => s.status === 'Draft' && s.can_approve !== false)
+          .map(s => s.id);
+        const allPageApprovableSelected = pageApprovableIds.length > 0 && pageApprovableIds.every(id => selectedApproveIds.has(id));
+
+        return (
             // Tab 2: My Appraisals Submission History List (Light styled)
             <div 
               style={{ 
@@ -2070,15 +2255,56 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
                 boxShadow: '0 2px 4px rgba(0,0,0,0.02)'
               }}
             >
-              <h2 style={{ fontSize: '16px', marginBottom: '16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', color: textDark, fontWeight: '750' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px', marginBottom: '16px' }}>
+                <h2 style={{ fontSize: '16px', margin: 0, display: 'flex', alignItems: 'center', gap: '8px', color: textDark, fontWeight: '750' }}>
                   <History size={18} style={{ color: primaryBlue }} />
                   <span>Submitted Appraisals History</span>
+                </h2>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                  {approvableSubmissions.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (selectedApproveIds.size === approvableSubmissions.length) {
+                          setSelectedApproveIds(new Set());
+                        } else {
+                          setSelectedApproveIds(new Set(approvableSubmissions.map(s => s.id)));
+                        }
+                      }}
+                      className="btn btn-secondary btn-sm"
+                      style={{ padding: '6px 12px', fontSize: '12px', fontWeight: '600', color: textDark, borderColor: borderLight }}
+                    >
+                      {selectedApproveIds.size === approvableSubmissions.length
+                        ? 'Clear Selection'
+                        : `Select All Drafts (${approvableSubmissions.length})`}
+                    </button>
+                  )}
+                  {selectedApproveIds.size > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleBulkApprove}
+                      disabled={bulkApproving}
+                      className="btn btn-primary btn-sm"
+                      style={{
+                        padding: '7px 14px',
+                        fontSize: '12px',
+                        fontWeight: '700',
+                        backgroundColor: '#059669',
+                        borderColor: '#059669',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '6px'
+                      }}
+                    >
+                      <Check size={14} />
+                      <span>{bulkApproving ? 'Approving...' : `Approve Selected (${selectedApproveIds.size})`}</span>
+                    </button>
+                  )}
+                  <span style={{ fontSize: '13px', fontWeight: '600', color: primaryBlue, backgroundColor: lightBlueBg, padding: '4px 10px', borderRadius: '12px', border: `1px solid ${borderLight}` }}>
+                    Total: {mySubmissions.length} {mySubmissions.length === 1 ? 'record' : 'records'}
+                  </span>
                 </div>
-                <span style={{ fontSize: '13px', fontWeight: '600', color: primaryBlue, backgroundColor: lightBlueBg, padding: '3px 10px', borderRadius: '12px', border: `1px solid ${borderLight}` }}>
-                  Total: {mySubmissions.length} {mySubmissions.length === 1 ? 'record' : 'records'}
-                </span>
-              </h2>
+              </div>
 
               {/* SKELETON LOADER FOR HISTORY LIST */}
               {loadingHistory ? (
@@ -2092,103 +2318,447 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
                   {employeeCode ? 'No appraisals submitted for this employee code yet.' : 'No appraisals submitted yet.'}
                 </p>
               ) : (
-                <div className="table-container">
-                  <table className="data-table" style={{ fontSize: '13px' }}>
-                    <thead>
-                      <tr style={{ backgroundColor: '#f8fafc' }}>
-                        <th style={{ color: textDark }}>Employee Code</th>
-                        <th style={{ color: textDark }}>Staff Name</th>
-                        <th style={{ color: textDark }}>Submission Date</th>
-                        <th style={{ color: textDark }}>Period</th>
-                        <th style={{ textAlign: 'center', color: textDark }}>Perf. Score</th>
-                        <th style={{ textAlign: 'center', color: textDark }}>Deductions</th>
-                        <th style={{ textAlign: 'center', color: textDark }}>Final Score</th>
-                        <th style={{ color: textDark }}>Rating</th>
-                        <th style={{ color: textDark }}>Status</th>
-                        <th style={{ color: textDark }}>Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {mySubmissions.map((sub) => (
-                        <tr key={sub.id} style={{ borderBottom: `1px solid ${borderLight}` }}>
-                          <td style={{ fontWeight: '600', color: textDark }}>{sub.employee_code}</td>
-                          <td style={{ fontWeight: '500', color: textDark }}>{sub.employee_name}</td>
-                          <td style={{ color: textDark }}>{new Date(sub.submitted_date).toLocaleDateString()}</td>
-                          <td style={{ color: textDark }}>{sub.assignment_period}</td>
-                          <td style={{ textAlign: 'center', color: textDark }}>{sub.performance_score}</td>
-                          <td style={{ textAlign: 'center', color: sub.total_deduction > 0 ? '#ef4444' : textDark }}>
-                            -{sub.total_deduction}
-                          </td>
-                          <td style={{ textAlign: 'center', fontWeight: '700', color: primaryBlue }}>{sub.final_score}</td>
-                          <td>
-                            <span className={`rating-badge ${getRatingBadgeClass(sub.rating)}`}>
-                              {sub.rating ? (() => {
-                                return sub.rating.includes('(') ? sub.rating.split('(')[1].split(')')[0] : sub.rating;
-                              })() : ''}
-                            </span>
-                          </td>
-                          <td>
-                            <span 
-                              style={{
-                                display: 'inline-block',
-                                padding: '2px 8px',
-                                borderRadius: '4px',
-                                fontSize: '10px',
-                                fontWeight: '600',
-                                backgroundColor: sub.status === 'Approved' ? '#d1fae5' : '#fef3c7',
-                                color: sub.status === 'Approved' ? '#065f46' : '#d97706',
-                                border: sub.status === 'Approved' ? '1px solid #a7f3d0' : '1px solid #fde047'
+                <>
+                  <div className="table-container">
+                    <table className="data-table" style={{ fontSize: '13px' }}>
+                      <thead>
+                        <tr style={{ backgroundColor: '#f8fafc' }}>
+                          <th style={{ width: '36px', textAlign: 'center', color: textDark }}>
+                            <input
+                              type="checkbox"
+                              checked={allPageApprovableSelected}
+                              disabled={pageApprovableIds.length === 0}
+                              title="Select all approvable drafts on this page"
+                              onChange={(e) => {
+                                setSelectedApproveIds(prev => {
+                                  const next = new Set(prev);
+                                  if (e.target.checked) {
+                                    pageApprovableIds.forEach(id => next.add(id));
+                                  } else {
+                                    pageApprovableIds.forEach(id => next.delete(id));
+                                  }
+                                  return next;
+                                });
                               }}
-                            >
-                              {sub.status}
-                            </span>
-                          </td>
-                          <td>
-                            <div style={{ display: 'flex', gap: '6px' }}>
-                              {sub.status === 'Draft' ? (
-                                <>
+                              style={{ cursor: pageApprovableIds.length > 0 ? 'pointer' : 'not-allowed', width: '15px', height: '15px' }}
+                            />
+                          </th>
+                          <th style={{ color: textDark }}>Employee Code</th>
+                          <th style={{ color: textDark }}>Staff Name</th>
+                          <th style={{ color: textDark }}>Submission Date</th>
+                          <th style={{ color: textDark }}>Period</th>
+                          <th style={{ textAlign: 'center', color: textDark }}>Perf. Score</th>
+                          <th style={{ textAlign: 'center', color: textDark }}>Deductions</th>
+                          <th style={{ textAlign: 'center', color: textDark }}>Final Score</th>
+                          <th style={{ color: textDark }}>Rating</th>
+                          <th style={{ color: textDark }}>Status</th>
+                          <th style={{ color: textDark }}>Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {pagedSubmissions.map((sub) => {
+                          const canApproveRow = sub.status === 'Draft' && sub.can_approve !== false;
+                          const awaitingAuthority = sub.status === 'Draft' && sub.can_approve === false;
+                          return (
+                            <tr key={sub.id} style={{ borderBottom: `1px solid ${borderLight}`, backgroundColor: selectedApproveIds.has(sub.id) ? '#f0fdf4' : 'transparent' }}>
+                              <td style={{ textAlign: 'center' }}>
+                                <input
+                                  type="checkbox"
+                                  checked={selectedApproveIds.has(sub.id)}
+                                  disabled={!canApproveRow}
+                                  title={canApproveRow ? 'Select for bulk approval' : (awaitingAuthority ? 'Requires Authority Approver' : 'Already Approved')}
+                                  onChange={(e) => {
+                                    setSelectedApproveIds(prev => {
+                                      const next = new Set(prev);
+                                      if (e.target.checked) next.add(sub.id);
+                                      else next.delete(sub.id);
+                                      return next;
+                                    });
+                                  }}
+                                  style={{ cursor: canApproveRow ? 'pointer' : 'not-allowed', width: '15px', height: '15px' }}
+                                />
+                              </td>
+                              <td style={{ fontWeight: '600', color: textDark }}>{sub.employee_code}</td>
+                              <td style={{ fontWeight: '500', color: textDark }}>{sub.employee_name}</td>
+                              <td style={{ color: textDark }}>{new Date(sub.submitted_date).toLocaleDateString()}</td>
+                              <td style={{ color: textDark }}>{sub.assignment_period}</td>
+                              <td style={{ textAlign: 'center', color: textDark }}>{sub.performance_score}</td>
+                              <td style={{ textAlign: 'center', color: sub.total_deduction > 0 ? '#ef4444' : textDark }}>
+                                -{sub.total_deduction}
+                              </td>
+                              <td style={{ textAlign: 'center', fontWeight: '700', color: primaryBlue }}>{sub.final_score}</td>
+                              <td>
+                                <span className={`rating-badge ${getRatingBadgeClass(sub.rating)}`}>
+                                  {sub.rating ? (() => {
+                                    return sub.rating.includes('(') ? sub.rating.split('(')[1].split(')')[0] : sub.rating;
+                                  })() : ''}
+                                </span>
+                              </td>
+                              <td>
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', alignItems: 'flex-start' }}>
+                                  <span 
+                                    style={{
+                                      display: 'inline-block',
+                                      padding: '2px 8px',
+                                      borderRadius: '4px',
+                                      fontSize: '10px',
+                                      fontWeight: '600',
+                                      backgroundColor: sub.status === 'Approved' ? '#d1fae5' : '#fef3c7',
+                                      color: sub.status === 'Approved' ? '#065f46' : '#d97706',
+                                      border: sub.status === 'Approved' ? '1px solid #a7f3d0' : '1px solid #fde047'
+                                    }}
+                                  >
+                                    {sub.status === 'Draft' ? 'Approval Pending' : sub.status}
+                                  </span>
+                                  {awaitingAuthority && (
+                                    <span style={{ fontSize: '10px', color: '#7c3aed', fontWeight: '600', display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+                                      <ShieldCheck size={11} />
+                                      Authority: {sub.authority_approver_info?.name || sub.authority_approver_info?.code || 'Assigned Approver'}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td>
+                                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
+                                  {sub.status === 'Draft' ? (
+                                    <>
+                                      <button 
+                                        onClick={() => handleEditDraft(sub)} 
+                                        className="btn btn-secondary btn-sm"
+                                        style={{ padding: '4px 8px', fontSize: '11px', color: textDark, borderColor: borderLight }}
+                                        title="Edit appraisal details"
+                                      >
+                                        <Edit size={11} style={{ marginRight: '3px' }} />
+                                        <span>Edit</span>
+                                      </button>
+                                      {canApproveRow ? (
+                                        <button 
+                                          onClick={() => handleApproveDraft(sub.id)} 
+                                          className="btn btn-primary btn-sm"
+                                          style={{ padding: '4px 8px', fontSize: '11px', backgroundColor: '#059669', borderColor: '#059669', boxShadow: 'none' }}
+                                          title="Finalize and lock appraisal"
+                                        >
+                                          <Check size={11} style={{ marginRight: '3px' }} />
+                                          <span>Approve</span>
+                                        </button>
+                                      ) : (
+                                        <span
+                                          title={`Only tagged authority approver (${sub.authority_approver_info?.name || sub.authority_approver_info?.code || 'Authority'}) can approve`}
+                                          style={{ fontSize: '10.5px', color: '#6d28d9', backgroundColor: '#f5f3ff', border: '1px solid #ddd6fe', padding: '3px 7px', borderRadius: '4px', fontWeight: '600' }}
+                                        >
+                                          Awaiting Authority
+                                        </span>
+                                      )}
+                                    </>
+                                  ) : (
+                                    <span style={{ fontSize: '11px', color: textMedium, fontStyle: 'italic', display: 'flex', alignItems: 'center' }}>
+                                      Locked
+                                    </span>
+                                  )}
                                   <button 
-                                    onClick={() => handleEditDraft(sub)} 
+                                    onClick={() => setPreviewPrevAppraisal(sub)} 
+                                    className="btn btn-secondary btn-sm"
+                                    style={{ padding: '4px 8px', fontSize: '11px', color: primaryBlue, borderColor: '#bfdbfe', backgroundColor: '#eff6ff' }}
+                                    title="View Read-only Appraisal Form"
+                                  >
+                                    <Eye size={11} />
+                                  </button>
+                                  <button 
+                                    onClick={() => handlePrintSub(sub)} 
                                     className="btn btn-secondary btn-sm"
                                     style={{ padding: '4px 8px', fontSize: '11px', color: textDark, borderColor: borderLight }}
-                                    title="Edit appraisal details"
+                                    title="Print Appraisal Form"
                                   >
-                                    <Edit size={11} style={{ marginRight: '3px' }} />
-                                    <span>Edit</span>
+                                    <Printer size={11} style={{ marginRight: '3px' }} />
+                                    <span>Print</span>
                                   </button>
-                                  <button 
-                                    onClick={() => handleApproveDraft(sub.id)} 
-                                    className="btn btn-primary btn-sm"
-                                    style={{ padding: '4px 8px', fontSize: '11px', backgroundColor: '#059669', borderColor: '#059669', boxShadow: 'none' }}
-                                    title="Finalize and lock appraisal"
-                                  >
-                                    <Check size={11} style={{ marginRight: '3px' }} />
-                                    <span>Approve</span>
-                                  </button>
-                                </>
-                              ) : (
-                                <span style={{ fontSize: '11px', color: textMedium, fontStyle: 'italic', display: 'flex', alignItems: 'center' }}>
-                                  Locked
-                                </span>
-                              )}
-                              <button 
-                                onClick={() => handlePrintSub(sub)} 
-                                className="btn btn-secondary btn-sm"
-                                style={{ padding: '4px 8px', fontSize: '11px', color: textDark, borderColor: borderLight }}
-                                title="Print Appraisal Form"
-                              >
-                                <Printer size={11} style={{ marginRight: '3px' }} />
-                                <span>Print</span>
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  <PaginationBar
+                    currentPage={safeMyPage}
+                    pageSize={myAppraisalsPageSize}
+                    totalItems={mySubmissions.length}
+                    onPageChange={setMyAppraisalsPage}
+                    onPageSizeChange={(sz) => {
+                      setMyAppraisalsPageSize(sz);
+                      setMyAppraisalsPage(1);
+                    }}
+                  />
+                </>
               )}
             </div>
+        );
+      })()}
+
+      {/* Read-Only PDF Style Appraisal Form Preview Modal (Req 3) */}
+      {previewPrevAppraisal && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            backgroundColor: 'rgba(15, 23, 42, 0.65)',
+            zIndex: 1100,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '20px'
+          }}
+          onClick={() => setPreviewPrevAppraisal(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              backgroundColor: '#ffffff',
+              borderRadius: '10px',
+              width: '100%',
+              maxWidth: '780px',
+              maxHeight: '90vh',
+              display: 'flex',
+              flexDirection: 'column',
+              boxShadow: '0 24px 60px rgba(0, 0, 0, 0.35)',
+              overflow: 'hidden'
+            }}
+          >
+            {/* Modal Toolbar */}
+            <div style={{ padding: '14px 20px', backgroundColor: '#0f172a', color: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <Eye size={17} color="#60a5fa" />
+                <span style={{ fontWeight: '700', fontSize: '14px' }}>
+                  Previous Appraisal Form — Read-Only PDF Preview ({previewPrevAppraisal.assignment_period || 'Previous Period'})
+                </span>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <button
+                  type="button"
+                  onClick={() => handlePrintSub(previewPrevAppraisal)}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '5px',
+                    padding: '6px 12px',
+                    borderRadius: '6px',
+                    border: '1px solid #3b82f6',
+                    backgroundColor: '#2563eb',
+                    color: '#ffffff',
+                    fontSize: '12px',
+                    fontWeight: '600',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <Printer size={13} />
+                  <span>Print / Save PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewPrevAppraisal(null)}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    padding: '6px',
+                    borderRadius: '6px',
+                    border: '1px solid rgba(255,255,255,0.2)',
+                    backgroundColor: 'transparent',
+                    color: '#ffffff',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+
+            {/* Paper Document Body */}
+            <div style={{ padding: '24px 28px', overflowY: 'auto', backgroundColor: '#e2e8f0' }}>
+              <div
+                style={{
+                  backgroundColor: '#ffffff',
+                  padding: '28px 32px',
+                  borderRadius: '4px',
+                  boxShadow: '0 4px 16px rgba(0,0,0,0.12)',
+                  color: '#0f172a',
+                  fontFamily: 'system-ui, -apple-system, sans-serif'
+                }}
+              >
+                <div style={{ textAlign: 'center', borderBottom: '3px double #0f172a', paddingBottom: '12px', marginBottom: '18px' }}>
+                  <img src="/iqraa-logo.png" alt="IQRAA Hospital" style={{ height: '42px', marginBottom: '6px', objectFit: 'contain' }} />
+                  <div style={{ fontSize: '18px', fontWeight: '800', letterSpacing: '0.04em' }}>PERFORMANCE APPRAISAL FORM</div>
+                  <div style={{ fontSize: '11.5px', color: '#475569', marginTop: '3px' }}>
+                    Read-Only Reference Copy • Status: <strong>{previewPrevAppraisal.status || 'Approved'}</strong>
+                  </div>
+                </div>
+
+                {/* Staff Metadata Grid */}
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', border: '1px solid #cbd5e1', marginBottom: '18px', fontSize: '12.5px' }}>
+                  <div style={{ padding: '8px 10px', borderBottom: '1px solid #cbd5e1', borderRight: '1px solid #cbd5e1' }}>
+                    <strong>Employee Code:</strong> {previewPrevAppraisal.employee_code}
+                  </div>
+                  <div style={{ padding: '8px 10px', borderBottom: '1px solid #cbd5e1' }}>
+                    <strong>Employee Name:</strong> {previewPrevAppraisal.employee_name}
+                  </div>
+                  <div style={{ padding: '8px 10px', borderBottom: '1px solid #cbd5e1', borderRight: '1px solid #cbd5e1' }}>
+                    <strong>Department:</strong> {previewPrevAppraisal.department}
+                  </div>
+                  <div style={{ padding: '8px 10px', borderBottom: '1px solid #cbd5e1' }}>
+                    <strong>Location:</strong> {previewPrevAppraisal.location || '—'}
+                  </div>
+                  <div style={{ padding: '8px 10px', borderBottom: '1px solid #cbd5e1', borderRight: '1px solid #cbd5e1' }}>
+                    <strong>Designation:</strong> {previewPrevAppraisal.designation}
+                  </div>
+                  <div style={{ padding: '8px 10px', borderBottom: '1px solid #cbd5e1' }}>
+                    <strong>Date of Joining:</strong> {previewPrevAppraisal.date_of_joining || '—'}
+                  </div>
+                  <div style={{ padding: '8px 10px', borderRight: '1px solid #cbd5e1' }}>
+                    <strong>Appraisal Period:</strong> {previewPrevAppraisal.assignment_period}
+                  </div>
+                  <div style={{ padding: '8px 10px' }}>
+                    <strong>Submitted Date:</strong> {previewPrevAppraisal.submitted_date ? new Date(previewPrevAppraisal.submitted_date).toLocaleDateString() : '—'}
+                  </div>
+                </div>
+
+                {/* Performance Domains Table */}
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12.5px', marginBottom: '18px' }}>
+                  <thead>
+                    <tr style={{ backgroundColor: '#f1f5f9' }}>
+                      <th style={{ border: '1px solid #cbd5e1', padding: '8px 10px', textAlign: 'left' }}>Performance Domain</th>
+                      <th style={{ border: '1px solid #cbd5e1', padding: '8px 10px', textAlign: 'center', width: '90px' }}>Max</th>
+                      <th style={{ border: '1px solid #cbd5e1', padding: '8px 10px', textAlign: 'center', width: '100px' }}>Obtained</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {[
+                      ['1. Job Competence', previewPrevAppraisal.job_competence],
+                      ['2. Productivity & Responsibility', previewPrevAppraisal.productivity_responsibility],
+                      ['3. Communication & Teamwork', previewPrevAppraisal.communication_teamwork],
+                      ['4. Professionalism & Discipline', previewPrevAppraisal.professionalism_discipline],
+                      ['5. Initiative & Continuous Improvement', previewPrevAppraisal.initiative_improvement],
+                    ].map(([label, val]) => (
+                      <tr key={label}>
+                        <td style={{ border: '1px solid #cbd5e1', padding: '7px 10px' }}>{label}</td>
+                        <td style={{ border: '1px solid #cbd5e1', padding: '7px 10px', textAlign: 'center' }}>20</td>
+                        <td style={{ border: '1px solid #cbd5e1', padding: '7px 10px', textAlign: 'center', fontWeight: '700' }}>{val ?? 0}</td>
+                      </tr>
+                    ))}
+                    <tr style={{ backgroundColor: '#f8fafc', fontWeight: '700' }}>
+                      <td style={{ border: '1px solid #cbd5e1', padding: '8px 10px' }}>Performance Total</td>
+                      <td style={{ border: '1px solid #cbd5e1', padding: '8px 10px', textAlign: 'center' }}>100</td>
+                      <td style={{ border: '1px solid #cbd5e1', padding: '8px 10px', textAlign: 'center' }}>{previewPrevAppraisal.performance_score ?? 0}</td>
+                    </tr>
+                    <tr>
+                      <td colSpan={2} style={{ border: '1px solid #cbd5e1', padding: '8px 10px', color: '#dc2626', fontWeight: '600' }}>
+                        Negative Marking / Deductions
+                      </td>
+                      <td style={{ border: '1px solid #cbd5e1', padding: '8px 10px', textAlign: 'center', color: '#dc2626', fontWeight: '700' }}>
+                        -{previewPrevAppraisal.total_deduction ?? 0}
+                      </td>
+                    </tr>
+                    <tr style={{ backgroundColor: '#eff6ff', fontWeight: '800' }}>
+                      <td colSpan={2} style={{ border: '1px solid #cbd5e1', padding: '9px 10px' }}>
+                        Net Marks Obtained / Final Score (3.00 Scale)
+                      </td>
+                      <td style={{ border: '1px solid #cbd5e1', padding: '9px 10px', textAlign: 'center', color: primaryBlue }}>
+                        {previewPrevAppraisal.marks_obtained ?? Math.max(0, (previewPrevAppraisal.performance_score || 0) - (previewPrevAppraisal.total_deduction || 0))} / 100 &nbsp;({Number(previewPrevAppraisal.final_score || 0).toFixed(2)} / 3.00)
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+
+                {/* Rating & Footer */}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 14px', backgroundColor: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '6px' }}>
+                  <div>
+                    <div style={{ fontSize: '11px', color: '#64748b', textTransform: 'uppercase', fontWeight: '700' }}>Final Assessment Rating</div>
+                    <div style={{ fontSize: '15px', fontWeight: '800', color: '#0f172a', marginTop: '2px' }}>{previewPrevAppraisal.rating || '—'}</div>
+                  </div>
+                  <div style={{ textAlign: 'right', fontSize: '11.5px', color: '#475569' }}>
+                    {previewPrevAppraisal.submitted_by_detail && (
+                      <div>Assessed By: <strong>{previewPrevAppraisal.submitted_by_detail.full_name || previewPrevAppraisal.submitted_by_detail.username}</strong></div>
+                    )}
+                    {previewPrevAppraisal.approved_by_detail && (
+                      <div>Approved By: <strong>{previewPrevAppraisal.approved_by_detail.full_name || previewPrevAppraisal.approved_by_detail.username}</strong></div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Minimum Incentive Eligibility Mark Warning Modal (Req 10) */}
+      {showMinMarkWarning && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            backgroundColor: 'rgba(15, 23, 42, 0.55)',
+            zIndex: 1200,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '16px'
+          }}
+        >
+          <div
+            style={{
+              backgroundColor: '#ffffff',
+              borderRadius: '12px',
+              width: '100%',
+              maxWidth: '470px',
+              padding: '24px',
+              boxShadow: '0 20px 50px rgba(0, 0, 0, 0.25)',
+              border: '1px solid #fde68a'
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', marginBottom: '14px' }}>
+              <div style={{ padding: '10px', borderRadius: '10px', backgroundColor: '#fef3c7', color: '#d97706', flexShrink: 0 }}>
+                <AlertTriangle size={22} />
+              </div>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '16px', fontWeight: '800', color: '#0f172a' }}>
+                  Below Minimum Incentive Eligibility Mark
+                </h3>
+                <p style={{ margin: '6px 0 0', fontSize: '13px', color: '#475569', lineHeight: 1.5 }}>
+                  <strong>{employeeName || employeeCode}</strong>&apos;s evaluated score of{' '}
+                  <strong style={{ color: '#dc2626' }}>{marksObtained} / 100 ({finalScoreFormatted} / 3.00)</strong> does not meet the minimum eligibility mark of{' '}
+                  <strong style={{ color: '#0f172a' }}>{minEligibilityMarks} / 100 ({((minEligibilityMarks / 100) * 3).toFixed(2)} / 3.00)</strong> required to qualify for incentive.
+                </p>
+              </div>
+            </div>
+
+            <div style={{ padding: '10px 12px', backgroundColor: '#fffbeb', border: '1px solid #fde68a', borderRadius: '8px', fontSize: '12px', color: '#92400e', marginBottom: '18px' }}>
+              You can still save this appraisal, however this staff member will <strong>not appear in the final Incentive Eligible report</strong> (they will only appear under the &ldquo;Below Minimum Mark&rdquo; filter).
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+              <button
+                type="button"
+                onClick={() => setShowMinMarkWarning(false)}
+                className="btn btn-secondary"
+                style={{ padding: '9px 16px', fontSize: '13px', fontWeight: '700' }}
+              >
+                Edit Score
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  setShowMinMarkWarning(false);
+                  await executeAppraisalSave();
+                }}
+                disabled={submitting}
+                className="btn btn-primary"
+                style={{ padding: '9px 18px', fontSize: '13px', fontWeight: '700', backgroundColor: '#d97706', borderColor: '#d97706' }}
+              >
+                {submitting ? 'Saving...' : 'Save Anyway'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
     </div>

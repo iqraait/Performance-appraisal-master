@@ -1,7 +1,7 @@
 from rest_framework import serializers
 from django.db.models import Q
 from .models import (
-    Employee, Appraisal, Branch, DepartmentAdmin, TrainingEmployee, TrainingPeriod,
+    Employee, Appraisal, Branch, Department, DepartmentAdmin, TrainingEmployee, TrainingPeriod,
     WhatsAppConfig, EmailConfig, TraineeAssessment,
     IncentivePeriod, DivisionRate, EmployeeLevelConfig, ExperienceLevelConfig, IncentiveRecord,
     DutyLocation
@@ -36,11 +36,18 @@ class AutoCreateBranchField(serializers.SlugRelatedField):
 class EmployeeSerializer(serializers.ModelSerializer):
     branch = AutoCreateBranchField(slug_field='name', queryset=Branch.objects.all(), required=False, allow_null=True)
     period_name = serializers.CharField(source='incentive_period.name', read_only=True)
+    incentive_periods_list = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
         model = Employee
         fields = '__all__'
+        extra_kwargs = {
+            'incentive_periods': {'required': False}
+        }
         validators = []  # Allows smooth upsert handling without premature unique_together rejection
+
+    def get_incentive_periods_list(self, obj):
+        return [{'id': p.id, 'name': p.name} for p in obj.incentive_periods.all()]
 
     def to_internal_value(self, data):
         d = data.copy() if hasattr(data, 'copy') else dict(data)
@@ -57,8 +64,14 @@ class EmployeeSerializer(serializers.ModelSerializer):
                 except ValueError:
                     pass
 
-        # Link to active or specified incentive period
-        active_p = IncentivePeriod.objects.filter(is_active=True).first()
+        # Branch-aware active incentive period lookup
+        branch_val = d.get('branch')
+        active_p = None
+        if branch_val:
+            active_p = IncentivePeriod.objects.filter(is_active=True, branch__name__iexact=str(branch_val).strip()).first()
+        if not active_p:
+            active_p = IncentivePeriod.objects.filter(is_active=True).first()
+
         inc_p_val = d.get('incentive_period')
         if inc_p_val == '' or inc_p_val is None or str(inc_p_val).lower() == 'null':
             if active_p:
@@ -81,6 +94,24 @@ class EmployeeSerializer(serializers.ModelSerializer):
             d['designation'] = 'Staff'
         return super().to_internal_value(d)
 
+    def create(self, validated_data):
+        periods = validated_data.pop('incentive_periods', None)
+        emp = super().create(validated_data)
+        if periods is not None:
+            emp.incentive_periods.set(periods)
+        if emp.incentive_period:
+            emp.incentive_periods.add(emp.incentive_period)
+        return emp
+
+    def update(self, instance, validated_data):
+        periods = validated_data.pop('incentive_periods', None)
+        emp = super().update(instance, validated_data)
+        if periods is not None:
+            emp.incentive_periods.set(periods)
+        if emp.incentive_period:
+            emp.incentive_periods.add(emp.incentive_period)
+        return emp
+
 
 
 class UserSerializer(serializers.ModelSerializer):
@@ -89,14 +120,61 @@ class UserSerializer(serializers.ModelSerializer):
         fields = ['id', 'username', 'email', 'is_staff', 'is_superuser']
 
 
+def get_authority_department_for_name(dept_str):
+    """Returns the Department object with has_authority_approval=True matching any token in dept_str."""
+    if not dept_str:
+        return None
+    tokens = [t.strip().lower() for t in str(dept_str).split(',') if t.strip()]
+    if not tokens:
+        return None
+    for d in Department.objects.filter(has_authority_approval=True).exclude(authority_approver_code=''):
+        if d.name.strip().lower() in tokens:
+            return d
+    return None
+
+
+def can_user_approve_appraisal(user, appraisal):
+    """Checks if user is permitted to approve the given appraisal, respecting Department Authority Approval."""
+    if not user or not user.is_authenticated:
+        return False
+    if user.is_superuser:
+        return True
+    auth_dept = get_authority_department_for_name(appraisal.department)
+    if auth_dept and auth_dept.authority_approver_code:
+        if auth_dept.authority_approver_user_id and auth_dept.authority_approver_user_id == user.id:
+            return True
+        if user.username.strip().lower() == auth_dept.authority_approver_code.strip().lower():
+            return True
+        return False
+    return bool(user.is_staff or hasattr(user, 'department_admin'))
+
+
 class AppraisalSerializer(serializers.ModelSerializer):
     branch = serializers.SlugRelatedField(slug_field='name', queryset=Branch.objects.all(), required=False, allow_null=True)
     submitted_by_detail = UserSerializer(source='submitted_by', read_only=True)
+    approved_by_detail = UserSerializer(source='approved_by', read_only=True)
+    can_approve = serializers.SerializerMethodField()
+    authority_approver_info = serializers.SerializerMethodField()
 
     class Meta:
         model = Appraisal
         fields = '__all__'
-        read_only_fields = ['performance_score', 'marks_obtained', 'final_score', 'rating', 'submitted_by']
+        read_only_fields = ['performance_score', 'marks_obtained', 'final_score', 'rating', 'submitted_by', 'approved_by', 'approved_at']
+
+    def get_can_approve(self, obj):
+        request = self.context.get('request')
+        user = request.user if request else None
+        return can_user_approve_appraisal(user, obj)
+
+    def get_authority_approver_info(self, obj):
+        auth_dept = get_authority_department_for_name(obj.department)
+        if auth_dept and auth_dept.authority_approver_code:
+            return {
+                'department': auth_dept.name,
+                'code': auth_dept.authority_approver_code,
+                'name': auth_dept.authority_approver_name or auth_dept.authority_approver_code
+            }
+        return None
 
     def validate(self, data):
         # Validate duplicate submission (same employee + period + department/location)
@@ -225,7 +303,11 @@ class AppraisalSerializer(serializers.ModelSerializer):
                 emp_qs = emp_qs.filter(branch=branch)
                 app_qs = app_qs.filter(branch=branch)
 
-            active_p = IncentivePeriod.objects.filter(is_active=True).first()
+            active_p = None
+            if branch:
+                active_p = IncentivePeriod.objects.filter(is_active=True, branch=branch).first()
+            if not active_p:
+                active_p = IncentivePeriod.objects.filter(is_active=True).first()
             assignment_period = data.get('assignment_period')
             if not assignment_period and instance:
                 assignment_period = instance.assignment_period
@@ -530,10 +612,15 @@ class EmailConfigSerializer(serializers.ModelSerializer):
 class IncentivePeriodSerializer(serializers.ModelSerializer):
     branch = AutoCreateBranchField(slug_field='name', queryset=Branch.objects.all(), required=False, allow_null=True)
     branch_name = serializers.ReadOnlyField(source='branch.name')
+    min_eligibility_score = serializers.SerializerMethodField()
 
     class Meta:
         model = IncentivePeriod
         fields = '__all__'
+
+    def get_min_eligibility_score(self, obj):
+        marks = float(obj.min_eligibility_marks or 0.0)
+        return round((marks * 3.0) / 100.0, 2)
 
 
 class DivisionRateSerializer(serializers.ModelSerializer):
@@ -594,5 +681,110 @@ class DutyLocationSerializer(serializers.ModelSerializer):
     def get_staff_count(self, obj):
         from .models import Employee
         return Employee.objects.filter(location__iexact=obj.name, status='Active', is_trashed=False).count()
+
+
+class DepartmentSerializer(serializers.ModelSerializer):
+    branch_name = serializers.CharField(source='branch.name', read_only=True)
+    staff_count = serializers.SerializerMethodField(read_only=True)
+    location_count = serializers.SerializerMethodField(read_only=True)
+    locations_list = serializers.SerializerMethodField(read_only=True)
+
+    class Meta:
+        model = Department
+        fields = [
+            'id', 'name', 'code', 'branch', 'branch_name', 'description',
+            'has_authority_approval', 'authority_approver_code', 'authority_approver_name',
+            'authority_approver_user', 'is_active',
+            'staff_count', 'location_count', 'locations_list',
+            'created_at', 'updated_at'
+        ]
+        read_only_fields = ['authority_approver_user']
+
+    def get_staff_count(self, obj):
+        return Employee.objects.filter(
+            Q(department__iexact=obj.name) | Q(department__icontains=obj.name),
+            status='Active', is_trashed=False
+        ).count()
+
+    def _get_dept_locations(self, obj):
+        locs = set()
+        for l in DutyLocation.objects.filter(department__iexact=obj.name, is_active=True).values_list('name', flat=True):
+            if l and l.strip():
+                locs.add(l.strip())
+        for l in Employee.objects.filter(
+            Q(department__iexact=obj.name) | Q(department__icontains=obj.name),
+            is_trashed=False
+        ).exclude(location='').values_list('location', flat=True).distinct():
+            if l:
+                for sub in l.split(','):
+                    if sub.strip():
+                        locs.add(sub.strip())
+        return sorted(list(locs))
+
+    def get_location_count(self, obj):
+        return len(self._get_dept_locations(obj))
+
+    def get_locations_list(self, obj):
+        return self._get_dept_locations(obj)
+
+    def _sync_authority_user(self, instance):
+        if instance.has_authority_approval and instance.authority_approver_code:
+            code = instance.authority_approver_code.strip()
+            emp = Employee.objects.filter(employee_code__iexact=code, is_trashed=False).first()
+            if emp and not instance.authority_approver_name:
+                instance.authority_approver_name = emp.name
+            user, created = User.objects.get_or_create(
+                username=code,
+                defaults={'is_staff': True}
+            )
+            if created:
+                user.set_password('Iqraa@123')
+            if not user.is_staff:
+                user.is_staff = True
+            user.save()
+            instance.authority_approver_user = user
+            instance.save(update_fields=['authority_approver_user', 'authority_approver_name'])
+
+            # Ensure user has DepartmentAdmin profile with branch access so they can log in and approve
+            da, da_created = DepartmentAdmin.objects.get_or_create(user=user)
+            changed = False
+            if instance.branch and instance.branch.name:
+                if not da.branches:
+                    da.branches = [instance.branch.name]
+                    changed = True
+                elif instance.branch.name not in da.branches:
+                    da.branches = list(da.branches) + [instance.branch.name]
+                    changed = True
+            elif emp and emp.branch and emp.branch.name:
+                if not da.branches:
+                    da.branches = [emp.branch.name]
+                    changed = True
+                elif emp.branch.name not in da.branches:
+                    da.branches = list(da.branches) + [emp.branch.name]
+                    changed = True
+            elif not da.branches:
+                all_brs = list(Branch.objects.values_list('name', flat=True))
+                if all_brs:
+                    da.branches = all_brs
+                    changed = True
+            if changed:
+                da.save()
+        else:
+            if instance.authority_approver_user is not None or not instance.has_authority_approval:
+                if not instance.has_authority_approval:
+                    instance.authority_approver_code = ''
+                    instance.authority_approver_name = ''
+                instance.authority_approver_user = None
+                instance.save(update_fields=['authority_approver_user', 'authority_approver_code', 'authority_approver_name'])
+
+    def create(self, validated_data):
+        instance = super().create(validated_data)
+        self._sync_authority_user(instance)
+        return instance
+
+    def update(self, instance, validated_data):
+        instance = super().update(instance, validated_data)
+        self._sync_authority_user(instance)
+        return instance
 
 

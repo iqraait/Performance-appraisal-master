@@ -26,13 +26,15 @@ from .views import (
     IncentiveCalculationView,
     IncentiveProcessActionView,
     IncentiveExcelExportView,
-    DutyLocationViewSet
+    DutyLocationViewSet,
+    DepartmentViewSet
 )
 
 router = DefaultRouter()
 router.register(r'employees', EmployeeViewSet, basename='employee')
 router.register(r'appraisals', AppraisalViewSet, basename='appraisal')
 router.register(r'branches', BranchViewSet, basename='branch')
+router.register(r'departments', DepartmentViewSet, basename='department')
 router.register(r'department-admins', DepartmentAdminViewSet, basename='department-admin')
 router.register(r'locations', DutyLocationViewSet, basename='location')
 router.register(r'training-employees', TrainingEmployeeViewSet, basename='training-employee')

@@ -44,7 +44,7 @@ export default function LocationMaster({ token, user, selectedBranch }) {
 
   // Pagination State
   const [currentPage, setCurrentPage] = useState(1);
-  const [pageSize, setPageSize] = useState(25);
+  const [pageSize, setPageSize] = useState(10);
 
   // Add / Edit Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -977,7 +977,7 @@ export default function LocationMaster({ token, user, selectedBranch }) {
                 <span>Per page:</span>
                 <select
                   value={pageSize}
-                  onChange={(e) => setPageSize(Number(e.target.value))}
+                  onChange={(e) => { setPageSize(Number(e.target.value)); setCurrentPage(1); }}
                   style={{
                     padding: '4px 8px',
                     borderRadius: '6px',
@@ -986,11 +986,10 @@ export default function LocationMaster({ token, user, selectedBranch }) {
                     backgroundColor: '#ffffff'
                   }}
                 >
-                  <option value={15}>15</option>
+                  <option value={10}>10</option>
                   <option value={25}>25</option>
                   <option value={50}>50</option>
                   <option value={100}>100</option>
-                  <option value={500}>All</option>
                 </select>
               </div>
             </div>

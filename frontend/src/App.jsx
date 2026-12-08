@@ -11,6 +11,7 @@ import TrainingMaster from './pages/TrainingMaster';
 import TraineeAssessmentForm from './pages/TraineeAssessmentForm';
 import IncentiveMaster from './pages/IncentiveMaster';
 import LocationMaster from './pages/LocationMaster';
+import DepartmentMaster from './pages/DepartmentMaster';
 import iqraaLogo from './assets/iqraa-logo.png';
 
 function RedirectToLoginWithReturn() {
@@ -410,6 +411,7 @@ function App() {
                         <Routes>
                           <Route path="/" element={<Dashboard token={token} user={user} selectedBranch={selectedBranch} />} />
                           <Route path="/employees" element={isDeptAdmin ? <Navigate to="/appraise" replace /> : <EmployeeMaster token={token} user={user} selectedBranch={selectedBranch} />} />
+                          <Route path="/departments" element={isDeptAdmin ? <Navigate to="/appraise" replace /> : <DepartmentMaster token={token} user={user} selectedBranch={selectedBranch} />} />
                           <Route path="/locations" element={isDeptAdmin ? <Navigate to="/appraise" replace /> : <LocationMaster token={token} user={user} selectedBranch={selectedBranch} />} />
                           <Route path="/reports" element={<AppraisalReports token={token} user={user} selectedBranch={selectedBranch} />} />
                           <Route path="/incentives" element={isDeptAdmin ? <Navigate to="/appraise" replace /> : <IncentiveMaster token={token} user={user} selectedBranch={selectedBranch} />} />

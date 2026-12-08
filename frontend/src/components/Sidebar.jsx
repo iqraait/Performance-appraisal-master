@@ -112,6 +112,13 @@ export default function Sidebar({ user, onLogout, selectedBranch, setSelectedBra
           visible: isSuperOrStaff,
         },
         {
+          name: 'Department Master',
+          to: '/departments',
+          icon: <Building2 size={18} />,
+          isActive: () => location.pathname === '/departments',
+          visible: isSuperOrStaff,
+        },
+        {
           name: 'Location Master',
           to: '/locations',
           icon: <MapPin size={18} />,

@@ -2,7 +2,7 @@ from django.contrib import admin
 from django import forms
 from django.utils.html import format_html, mark_safe
 from .models import (
-    Employee, Appraisal, DepartmentAdmin, Branch, TrainingEmployee, 
+    Employee, Appraisal, DepartmentAdmin, Branch, Department, TrainingEmployee, 
     WhatsAppConfig, EmailConfig, TraineeAssessment,
     IncentivePeriod, DivisionRate, EmployeeLevelConfig, ExperienceLevelConfig, IncentiveRecord,
     DutyLocation
@@ -273,7 +273,7 @@ class AppraisalAdmin(admin.ModelAdmin):
 
 @admin.register(IncentivePeriod)
 class IncentivePeriodAdmin(admin.ModelAdmin):
-    list_display = ('name', 'branch', 'months', 'cutoff_date', 'active_badge', 'created_at')
+    list_display = ('name', 'branch', 'months', 'cutoff_date', 'min_eligibility_marks', 'active_badge', 'created_at')
     list_filter = ('branch', 'is_active')
     search_fields = ('name', 'months', 'branch__name')
     list_per_page = 25
@@ -348,8 +348,9 @@ class IncentiveRecordAdmin(admin.ModelAdmin):
 class DepartmentAdminForm(forms.ModelForm):
     departments = forms.MultipleChoiceField(
         choices=[],
+        required=False,
         widget=forms.SelectMultiple(attrs={'id': 'id_departments', 'class': 'iqraa-select2', 'style': 'width: 100%;'}),
-        help_text="Select one or more authorized departments. If left untagged, the administrator will have no access."
+        help_text="Optional. Staff access is primarily governed by assigned Duty Locations."
     )
     locations = forms.MultipleChoiceField(
         choices=[],
@@ -488,6 +489,15 @@ class DutyLocationAdminForm(forms.ModelForm):
         super().__init__(*args, **kwargs)
         dept_val = self.instance.department if self.instance else None
         self.fields['department'].widget = forms.Select(choices=get_department_choices(dept_val))
+
+
+@admin.register(Department)
+class DepartmentMasterAdmin(admin.ModelAdmin):
+    list_display = ('name', 'code', 'branch', 'has_authority_approval', 'authority_approver_code', 'authority_approver_name', 'is_active', 'created_at')
+    list_filter = ('is_active', 'has_authority_approval', 'branch')
+    search_fields = ('name', 'code', 'authority_approver_code', 'authority_approver_name')
+    ordering = ('name',)
+    list_per_page = 30
 
 
 @admin.register(DutyLocation)

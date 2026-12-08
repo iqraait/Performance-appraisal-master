@@ -33,6 +33,7 @@ import {
   Layers,
   Filter
 } from 'lucide-react';
+import PaginationBar from '../components/PaginationBar';
 
 export default function Dashboard({ token, user, selectedBranch }) {
   const navigate = useNavigate();
@@ -43,12 +44,16 @@ export default function Dashboard({ token, user, selectedBranch }) {
   const [currentTimeStr, setCurrentTimeStr] = useState('');
 
   // Table Controls & Filter states
-  const [activeTableTab, setActiveTableTab] = useState('pending'); // 'pending' | 'submitted' | 'all'
+  const [activeTableTab, setActiveTableTab] = useState('pending'); // 'pending' | 'approval_pending' | 'submitted' | 'all'
   const [tableSearch, setTableSearch] = useState('');
   const [tableDeptFilter, setTableDeptFilter] = useState('All');
   const [tableLocFilter, setTableLocFilter] = useState('All');
   const [tablePage, setTablePage] = useState(1);
-  const TABLE_ITEMS_PER_PAGE = 10;
+  const [tablePageSize, setTablePageSize] = useState(10);
+
+  // Period selector for Dashboard (defaults to Active Period)
+  const [periodsList, setPeriodsList] = useState([]);
+  const [selectedPeriodId, setSelectedPeriodId] = useState('');
 
   // Details Modal state
   const [modalItem, setModalItem] = useState(null);
@@ -92,11 +97,32 @@ export default function Dashboard({ token, user, selectedBranch }) {
   }, []);
 
   useEffect(() => {
+    const fetchPeriods = async () => {
+      try {
+        const bq = selectedBranch ? `?branch=${encodeURIComponent(selectedBranch)}` : '';
+        const res = await fetch(`http://${window.location.hostname}:8000/api/incentives/periods/${bq}`, {
+          headers: { 'Authorization': `Token ${token}` }
+        });
+        if (res.ok) {
+          const data = await res.json();
+          setPeriodsList(Array.isArray(data) ? data : []);
+          const act = (Array.isArray(data) ? data : []).find(p => p.is_active);
+          setSelectedPeriodId(act ? String(act.id) : '');
+        }
+      } catch (e) {}
+    };
+    if (token) fetchPeriods();
+  }, [token, selectedBranch]);
+
+  useEffect(() => {
     const fetchStats = async () => {
       setLoading(true);
       try {
-        const branchQuery = selectedBranch ? `?branch=${encodeURIComponent(selectedBranch)}` : '';
-        const response = await fetch(`http://${window.location.hostname}:8000/api/dashboard/${branchQuery}`, {
+        const params = new URLSearchParams();
+        if (selectedBranch) params.set('branch', selectedBranch);
+        if (selectedPeriodId) params.set('period_id', selectedPeriodId);
+        const qs = params.toString() ? `?${params.toString()}` : '';
+        const response = await fetch(`http://${window.location.hostname}:8000/api/dashboard/${qs}`, {
           headers: {
             'Authorization': `Token ${token}`,
           }
@@ -104,7 +130,9 @@ export default function Dashboard({ token, user, selectedBranch }) {
         if (response.ok) {
           const data = await response.json();
           setStats(data);
-          if ((data.pending_list || []).length === 0 && (data.submitted_list || []).length > 0) {
+          if ((data.pending_list || []).length === 0 && (data.approval_pending_list || []).length > 0) {
+            setActiveTableTab('approval_pending');
+          } else if ((data.pending_list || []).length === 0 && (data.submitted_list || []).length > 0) {
             setActiveTableTab('submitted');
           }
         } else {
@@ -118,7 +146,7 @@ export default function Dashboard({ token, user, selectedBranch }) {
     };
 
     fetchStats();
-  }, [token, selectedBranch]);
+  }, [token, selectedBranch, selectedPeriodId]);
 
   // Handle escape key to close modal
   useEffect(() => {
@@ -135,11 +163,15 @@ export default function Dashboard({ token, user, selectedBranch }) {
     total_employees = 0,
     total_appraisals = 0,
     pending_appraisals = 0,
+    approval_pending_count = 0,
+    approved_count = 0,
     completion_rate = 0,
     ratings = {},
     score_distribution = [],
     department_stats = [],
     pending_list = [],
+    approval_pending_list = [],
+    approved_list = [],
     submitted_list = [],
     dept_admin_info = null,
     active_period = null
@@ -274,6 +306,8 @@ export default function Dashboard({ token, user, selectedBranch }) {
     let source = [];
     if (activeTableTab === 'pending') {
       source = pending_list.map(emp => ({ ...emp, isSubmitted: false }));
+    } else if (activeTableTab === 'approval_pending') {
+      source = approval_pending_list.map(app => ({ ...app, isSubmitted: true }));
     } else if (activeTableTab === 'submitted') {
       source = submitted_list.map(app => ({ ...app, isSubmitted: true }));
     } else {
@@ -318,14 +352,14 @@ export default function Dashboard({ token, user, selectedBranch }) {
 
       return true;
     });
-  }, [activeTableTab, pending_list, submitted_list, allEmployeesList, tableSearch, tableDeptFilter, tableLocFilter]);
+  }, [activeTableTab, pending_list, approval_pending_list, submitted_list, allEmployeesList, tableSearch, tableDeptFilter, tableLocFilter]);
 
-  // Table pagination calculations (10 items per page)
-  const totalTablePages = Math.ceil(filteredTableData.length / TABLE_ITEMS_PER_PAGE) || 1;
+  // Table pagination calculations (selectable 10 / 25 / 50 / 100)
+  const totalTablePages = Math.ceil(filteredTableData.length / tablePageSize) || 1;
   const currentTablePageSafe = Math.min(tablePage, totalTablePages);
   const paginatedTableData = filteredTableData.slice(
-    (currentTablePageSafe - 1) * TABLE_ITEMS_PER_PAGE,
-    currentTablePageSafe * TABLE_ITEMS_PER_PAGE
+    (currentTablePageSafe - 1) * tablePageSize,
+    currentTablePageSafe * tablePageSize
   );
 
   // Open details modal for an employee / appraisal
@@ -379,6 +413,25 @@ export default function Dashboard({ token, user, selectedBranch }) {
         </div>
 
         <div className="dashboard-top-pills">
+          {/* Active Period Switcher Pill (Req 5) */}
+          {!isDeptAdmin && periodsList.length > 0 && (
+            <div className="branch-indicator-pill" style={{ backgroundColor: '#ffffff', border: '1.5px solid #cbd5e1', padding: '6px 12px', gap: '8px' }}>
+              <Calendar size={15} color="#0066ff" />
+              <select
+                value={selectedPeriodId}
+                onChange={(e) => setSelectedPeriodId(e.target.value)}
+                style={{ border: 'none', background: 'transparent', fontWeight: 700, fontSize: '12.5px', color: '#0f172a', outline: 'none', cursor: 'pointer' }}
+                title="Switch Appraisal Period"
+              >
+                {periodsList.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}{p.is_active ? ' ★ Active' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           {/* Branch Pill */}
           <div 
             className="branch-indicator-pill"
@@ -474,8 +527,8 @@ export default function Dashboard({ token, user, selectedBranch }) {
         </div>
       )}
 
-      {/* 4 Executive Metric Cards (Total Employees, Appraisals Submitted, Pending, and Completion Rate) */}
-      <div className="dashboard-kpi-grid">
+      {/* Executive Metric Cards (Total Employees, Appraisals Submitted, Pending, Approval Pending, and Completion Rate) */}
+      <div className="dashboard-kpi-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))' }}>
         {/* Card 1: Total Employees */}
         <div className="card kpi-card kpi-card-blue">
           <div className="kpi-card-inner">
@@ -487,7 +540,7 @@ export default function Dashboard({ token, user, selectedBranch }) {
               <div className="kpi-number">{total_employees}</div>
               <div className="kpi-trend up">
                 <TrendingUp size={13} />
-                <span>Active Period Staff</span>
+                <span>{active_period || 'Active Period Staff'}</span>
               </div>
             </div>
           </div>
@@ -495,7 +548,7 @@ export default function Dashboard({ token, user, selectedBranch }) {
         </div>
 
         {/* Card 2: Appraisals Submitted */}
-        <div className="card kpi-card kpi-card-green">
+        <div className="card kpi-card kpi-card-green" style={{ cursor: 'pointer' }} onClick={() => setActiveTableTab('submitted')}>
           <div className="kpi-card-inner">
             <div className="kpi-icon-badge kpi-icon-green">
               <FileCheck size={20} color="#00b87c" />
@@ -505,15 +558,38 @@ export default function Dashboard({ token, user, selectedBranch }) {
               <div className="kpi-number">{total_appraisals}</div>
               <div className="kpi-trend up">
                 <CheckCircle2 size={13} />
-                <span>Completed Reviews</span>
+                <span>{approved_count} Approved</span>
               </div>
             </div>
           </div>
           <FileCheck size={84} className="kpi-watermark-icon" aria-hidden="true" />
         </div>
 
-        {/* Card 3: Pending Appraisals */}
-        <div className="card kpi-card kpi-card-orange">
+        {/* Card 3: Approval Pending (Req 15) */}
+        <div
+          className="card kpi-card"
+          style={{ cursor: 'pointer', borderLeft: '4px solid #6366f1', background: 'linear-gradient(135deg, #ffffff 0%, #eef2ff 100%)' }}
+          onClick={() => setActiveTableTab('approval_pending')}
+          title="Click to view appraisals awaiting final approval"
+        >
+          <div className="kpi-card-inner">
+            <div className="kpi-icon-badge" style={{ backgroundColor: 'rgba(99, 102, 241, 0.14)' }}>
+              <ShieldCheck size={20} color="#4f46e5" />
+            </div>
+            <div className="kpi-content">
+              <span className="kpi-title" style={{ color: '#4338ca' }}>APPROVAL PENDING</span>
+              <div className="kpi-number" style={{ color: '#3730a3' }}>{approval_pending_count}</div>
+              <div className="kpi-trend" style={{ color: '#4f46e5' }}>
+                <AlertCircle size={13} />
+                <span>Awaiting Approval</span>
+              </div>
+            </div>
+          </div>
+          <ShieldCheck size={84} className="kpi-watermark-icon" aria-hidden="true" />
+        </div>
+
+        {/* Card 4: Pending Appraisals */}
+        <div className="card kpi-card kpi-card-orange" style={{ cursor: 'pointer' }} onClick={() => setActiveTableTab('pending')}>
           <div className="kpi-card-inner">
             <div className="kpi-icon-badge kpi-icon-orange">
               <Clock size={20} color="#f97316" />
@@ -523,14 +599,14 @@ export default function Dashboard({ token, user, selectedBranch }) {
               <div className="kpi-number">{pending_appraisals}</div>
               <div className="kpi-trend down">
                 <Clock size={13} />
-                <span>Awaiting Submission</span>
+                <span>Awaiting Assessment</span>
               </div>
             </div>
           </div>
           <Clock size={84} className="kpi-watermark-icon" aria-hidden="true" />
         </div>
 
-        {/* Card 4: Completion Rate */}
+        {/* Card 5: Completion Rate */}
         <div className="card kpi-card kpi-card-purple">
           <div className="kpi-card-inner">
             <div className="kpi-icon-badge kpi-icon-purple">
@@ -796,6 +872,14 @@ export default function Dashboard({ token, user, selectedBranch }) {
               <span className="tab-count-badge">{pending_list.length}</span>
             </button>
             <button
+              className={`dashboard-tab-btn ${activeTableTab === 'approval_pending' ? 'active' : ''}`}
+              onClick={() => setActiveTableTab('approval_pending')}
+            >
+              <ShieldCheck size={15} />
+              <span>Approval Pending</span>
+              <span className="tab-count-badge" style={{ backgroundColor: '#eef2ff', color: '#4338ca' }}>{approval_pending_list.length}</span>
+            </button>
+            <button
               className={`dashboard-tab-btn ${activeTableTab === 'submitted' ? 'active' : ''}`}
               onClick={() => setActiveTableTab('submitted')}
             >
@@ -935,10 +1019,17 @@ export default function Dashboard({ token, user, selectedBranch }) {
 
                         <td>
                           {isSubmitted ? (
-                            <span className="status-pill status-pill-submitted">
-                              <CheckCircle2 size={12} />
-                              <span>Submitted</span>
-                            </span>
+                            item.status === 'Draft' ? (
+                              <span className="status-pill" style={{ backgroundColor: '#eef2ff', color: '#4338ca', border: '1px solid #c7d2fe', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                                <ShieldCheck size={12} />
+                                <span>Approval Pending</span>
+                              </span>
+                            ) : (
+                              <span className="status-pill status-pill-submitted">
+                                <CheckCircle2 size={12} />
+                                <span>Approved</span>
+                              </span>
+                            )
                           ) : (
                             <span className="status-pill status-pill-pending">
                               <Clock size={12} />
@@ -967,6 +1058,15 @@ export default function Dashboard({ token, user, selectedBranch }) {
                                 title="Open appraisal submission form"
                               >
                                 Go to Form →
+                              </button>
+                            ) : item.status === 'Draft' ? (
+                              <button
+                                onClick={() => navigate(`/appraise?tab=list`)}
+                                className="btn-table-action"
+                                style={{ backgroundColor: '#4f46e5', color: '#ffffff' }}
+                                title="Open My Appraisals to review and approve"
+                              >
+                                Approve →
                               </button>
                             ) : (
                               <button
@@ -1000,40 +1100,16 @@ export default function Dashboard({ token, user, selectedBranch }) {
             </div>
           )}
 
-          {/* Table Pagination Bar */}
-          {filteredTableData.length > TABLE_ITEMS_PER_PAGE && (
-            <div className="card-pagination-bar" style={{ marginTop: '16px' }}>
-              <span className="card-pagination-label">
-                Showing {(currentTablePageSafe - 1) * TABLE_ITEMS_PER_PAGE + 1}–{Math.min(currentTablePageSafe * TABLE_ITEMS_PER_PAGE, filteredTableData.length)} of {filteredTableData.length} records
-              </span>
-              <div className="card-pagination-actions">
-                <button
-                  className="card-page-btn"
-                  disabled={currentTablePageSafe <= 1}
-                  onClick={() => setTablePage(p => Math.max(1, p - 1))}
-                  title="Previous Page"
-                >
-                  <ChevronLeft size={14} />
-                </button>
-                {Array.from({ length: totalTablePages }, (_, i) => i + 1).map(num => (
-                  <button
-                    key={num}
-                    className={`card-page-num ${currentTablePageSafe === num ? 'active' : ''}`}
-                    onClick={() => setTablePage(num)}
-                  >
-                    {num}
-                  </button>
-                ))}
-                <button
-                  className="card-page-btn"
-                  disabled={currentTablePageSafe >= totalTablePages}
-                  onClick={() => setTablePage(p => Math.min(totalTablePages, p + 1))}
-                  title="Next Page"
-                >
-                  <ChevronRight size={14} />
-                </button>
-              </div>
-            </div>
+          {/* Table Pagination Bar (10 / 25 / 50 / 100) */}
+          {filteredTableData.length > 0 && (
+            <PaginationBar
+              totalItems={filteredTableData.length}
+              currentPage={currentTablePageSafe}
+              pageSize={tablePageSize}
+              onPageChange={setTablePage}
+              onPageSizeChange={setTablePageSize}
+              label="records"
+            />
           )}
         </div>
       </div>

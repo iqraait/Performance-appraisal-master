@@ -23,8 +23,10 @@ import {
   TrendingDown,
   X,
   Calendar,
-  User
+  User,
+  ArrowRightLeft
 } from 'lucide-react';
+import PaginationBar from '../components/PaginationBar';
 
 const copyTextToClipboard = async (text) => {
   if (navigator.clipboard && window.isSecureContext) {
@@ -128,13 +130,27 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
     'SOCIAL WORK', 'STORE', 'SURGERY', 'TRANSPORT', 'UROLOGY'
   ];
 
-  // Available departments/locations/designations/divisions/levels for filter dropdowns
+  // Available departments/locations/designations/divisions/categories/levels for filter & registration dropdowns
   const [depts, setDepts] = useState(DEFAULT_HOSPITAL_DEPTS);
   const [locs, setLocs] = useState([]);
   const [desigs, setDesigs] = useState([]);
   const [divisions, setDivisions] = useState([]);
-  const [levels, setLevels] = useState([]);
+  const [categories, setCategories] = useState(['PERMANENT', 'CONTRACT', 'TRAINEE', 'TEMPORARY', 'STAFF']);
+  const [levels, setLevels] = useState(['MAN', 'SUP', 'MID', 'LOW']);
   const [deptLocationsMap, setDeptLocationsMap] = useState({});
+
+  // Pagination & Multi-selection states (Req 2, Req 7, Req 11)
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
+  const [selectedEmpIds, setSelectedEmpIds] = useState(new Set());
+
+  // Switch Period Modal states (Req 11)
+  const [isSwitchModalOpen, setIsSwitchModalOpen] = useState(false);
+  const [switchMode, setSwitchMode] = useState('selected'); // 'selected' | 'locations' | 'all_in_period'
+  const [switchSourcePeriodId, setSwitchSourcePeriodId] = useState('');
+  const [switchTargetPeriodId, setSwitchTargetPeriodId] = useState('');
+  const [switchLocations, setSwitchLocations] = useState([]);
+  const [switchLoading, setSwitchLoading] = useState(false);
   const [organizations, setOrganizations] = useState([
     'IQRAA INTERNATIONAL HOSPITAL & RESEARCH CENTRE',
     'IQRAA HOSPITAL',
@@ -186,6 +202,7 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
   const [excelFile, setExcelFile] = useState(null);
   const [importSummary, setImportSummary] = useState(null);
   const [failedRows, setFailedRows] = useState([]);
+  const [importBlockedError, setImportBlockedError] = useState('');
   const [importLoading, setImportLoading] = useState(false);
 
   // Department Admin Management Modal State
@@ -294,15 +311,21 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
   const fetchEmployees = async () => {
     setLoading(true);
     try {
-      let url = `http://${window.location.hostname}:8000/api/employees/?search=${encodeURIComponent(search.trim())}&department=${encodeURIComponent(deptFilter)}&location=${encodeURIComponent(locFilter)}&designation=${encodeURIComponent(desigFilter)}&status=${encodeURIComponent(statusFilter)}&branch=${encodeURIComponent(selectedBranch || '')}`;
-      if (viewMode === 'trash') {
-        url += `&trashed=true`;
-      } else {
-        url += `&trashed=false`;
-      }
+      const params = new URLSearchParams();
+      if (search.trim()) params.append('search', search.trim());
+      if (deptFilter) params.append('department', deptFilter);
+      if (locFilter) params.append('location', locFilter);
+      if (desigFilter) params.append('designation', desigFilter);
+      if (divFilter) params.append('division', divFilter);
+      if (levelFilter) params.append('level', levelFilter);
+      if (statusFilter) params.append('status', statusFilter);
+      if (selectedBranch) params.append('branch', selectedBranch);
+      params.append('trashed', viewMode === 'trash' ? 'true' : 'false');
       if (periodFilter && periodFilter !== 'all') {
-        url += `&period=${periodFilter}`;
+        params.append('period', periodFilter);
       }
+
+      const url = `http://${window.location.hostname}:8000/api/employees/?${params.toString()}`;
       const response = await fetch(url, {
         headers: { 'Authorization': `Token ${token}` }
       });
@@ -315,6 +338,7 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
         const uniqueLocs = [...new Set(data.flatMap(e => (e.location || '').split(',').map(s => s.trim())))].filter(Boolean).sort();
         const uniqueDesigs = [...new Set(data.map(e => e.designation))].filter(Boolean).sort();
         const uniqueDivs = [...new Set(data.map(e => e.division))].filter(Boolean).sort();
+        const uniqueCats = [...new Set(data.map(e => e.category))].filter(Boolean).sort();
         const uniqueLvls = [...new Set(data.map(e => e.level))].filter(Boolean).sort();
         const uniqueOrgs = [...new Set(data.map(e => e.organization))].filter(Boolean).sort();
 
@@ -330,8 +354,11 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
         if (uniqueDivs.length > 0) {
           setDivisions(prev => prev.length === 0 ? uniqueDivs : [...new Set([...prev, ...uniqueDivs])].sort());
         }
+        if (uniqueCats.length > 0) {
+          setCategories(prev => [...new Set([...prev, ...uniqueCats])].sort());
+        }
         if (uniqueLvls.length > 0) {
-          setLevels(prev => prev.length === 0 ? uniqueLvls : [...new Set([...prev, ...uniqueLvls])].sort());
+          setLevels(prev => [...new Set([...prev, ...uniqueLvls])].sort());
         }
         if (uniqueOrgs.length > 0) {
           setOrganizations(prev => [...new Set([...prev, ...uniqueOrgs])].sort());
@@ -345,23 +372,27 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
   };
 
   useEffect(() => {
+    setCurrentPage(1);
+    setSelectedEmpIds(new Set());
     fetchEmployees();
     fetchTrashCount();
-  }, [search, deptFilter, locFilter, desigFilter, statusFilter, selectedBranch, periodFilter, viewMode]);
+  }, [search, deptFilter, locFilter, desigFilter, divFilter, levelFilter, statusFilter, selectedBranch, periodFilter, viewMode]);
 
-  // Load incentive periods
+  // Load incentive periods (branch-aware for Req 5)
   useEffect(() => {
     const fetchPeriods = async () => {
       try {
-        const res = await fetch(`http://${window.location.hostname}:8000/api/incentives/periods/`, {
+        const params = new URLSearchParams();
+        if (selectedBranch) params.append('branch', selectedBranch);
+        const res = await fetch(`http://${window.location.hostname}:8000/api/incentives/periods/?${params.toString()}`, {
           headers: { 'Authorization': `Token ${token}` }
         });
         if (res.ok) {
           const data = await res.json();
           setIncentivePeriods(data);
-          const act = data.find(p => p.is_active);
+          const act = data.find(p => p.is_active) || null;
+          setActivePeriod(act);
           if (act) {
-            setActivePeriod(act);
             setFormData(prev => ({
               ...prev,
               assignment_period: (!prev.assignment_period || prev.assignment_period === 'April-2026 to June-2026') ? act.name : prev.assignment_period,
@@ -380,13 +411,15 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
       }
     };
     if (token) fetchPeriods();
-  }, [token]);
+  }, [token, selectedBranch]);
 
-  // Load departments, locations, and organizations from DB metadata
+  // Load departments, locations, organizations, divisions, categories, levels, designations from DB metadata (Req 12)
   useEffect(() => {
     const fetchMeta = async () => {
       try {
-        const res = await fetch(`http://${window.location.hostname}:8000/api/meta/departments-locations/`, {
+        const params = new URLSearchParams();
+        if (selectedBranch) params.append('branch', selectedBranch);
+        const res = await fetch(`http://${window.location.hostname}:8000/api/meta/departments-locations/?${params.toString()}`, {
           headers: token ? { 'Authorization': `Token ${token}` } : {}
         });
         if (res.ok) {
@@ -403,20 +436,41 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
           if (data.organizations && data.organizations.length > 0) {
             setOrganizations(data.organizations);
           }
+          if (data.divisions && data.divisions.length > 0) {
+            setDivisions(prev => [...new Set([...prev, ...data.divisions])].sort());
+          }
+          if (data.categories && data.categories.length > 0) {
+            setCategories(prev => [...new Set([...prev, ...data.categories])].sort());
+          }
+          if (data.levels && data.levels.length > 0) {
+            setLevels(prev => [...new Set([...prev, ...data.levels])].sort());
+          }
+          if (data.designations && data.designations.length > 0) {
+            setDesigs(prev => [...new Set([...prev, ...data.designations])].sort());
+          }
         }
       } catch (err) {
         console.error("Failed to load departments and locations", err);
       }
     };
     fetchMeta();
-  }, [token]);
+  }, [token, selectedBranch]);
 
 
   const handleExportEmployees = () => {
-    let exportUrl = `http://${window.location.hostname}:8000/api/employees/export-excel/?search=${search}&department=${deptFilter}&location=${locFilter}&designation=${desigFilter}&status=${statusFilter}&branch=${encodeURIComponent(selectedBranch || '')}`;
+    const params = new URLSearchParams();
+    if (search.trim()) params.append('search', search.trim());
+    if (deptFilter) params.append('department', deptFilter);
+    if (locFilter) params.append('location', locFilter);
+    if (desigFilter) params.append('designation', desigFilter);
+    if (divFilter) params.append('division', divFilter);
+    if (levelFilter) params.append('level', levelFilter);
+    if (statusFilter) params.append('status', statusFilter);
+    if (selectedBranch) params.append('branch', selectedBranch);
     if (periodFilter && periodFilter !== 'all') {
-      exportUrl += `&period=${periodFilter}`;
+      params.append('period', periodFilter);
     }
+    const exportUrl = `http://${window.location.hostname}:8000/api/employees/export-excel/?${params.toString()}`;
     triggerToast('Preparing Excel export...');
     fetch(exportUrl, {
       headers: { 'Authorization': `Token ${token}` }
@@ -675,11 +729,168 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
       const data = await response.json();
       if (response.ok) {
         triggerToast(data.message || 'Trash emptied.');
+        setSelectedEmpIds(new Set());
         fetchEmployees();
         fetchTrashCount();
       }
     } catch (err) {
       triggerToast('Network error emptying trash.', 'error');
+    }
+  };
+
+  // Multiple Deletion / Restore / Permanent Delete handlers (Req 7)
+  const handleBulkDeleteSelected = async () => {
+    const ids = Array.from(selectedEmpIds);
+    if (ids.length === 0) return;
+    if (!window.confirm(`Move ${ids.length} selected employee(s) to Trash? They can be restored anytime from the Trash Bin.`)) return;
+    try {
+      const response = await fetch(`http://${window.location.hostname}:8000/api/employees/bulk-trash/`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Token ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ employee_ids: ids })
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.ok) {
+        triggerToast(data.message || `${ids.length} employee(s) moved to trash.`);
+        setSelectedEmpIds(new Set());
+        fetchEmployees();
+        fetchTrashCount();
+      } else {
+        triggerToast(data.error || 'Failed to delete selected employees.', 'error');
+      }
+    } catch (err) {
+      triggerToast('Network error deleting selected employees.', 'error');
+    }
+  };
+
+  const handleBulkRestoreSelected = async () => {
+    const ids = Array.from(selectedEmpIds);
+    if (ids.length === 0) return;
+    if (!window.confirm(`Restore ${ids.length} selected employee(s) back to Active Directory?`)) return;
+    try {
+      const response = await fetch(`http://${window.location.hostname}:8000/api/employees/bulk-restore/`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Token ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ employee_ids: ids })
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.ok) {
+        triggerToast(data.message || `${ids.length} employee(s) restored.`);
+        setSelectedEmpIds(new Set());
+        fetchEmployees();
+        fetchTrashCount();
+      } else {
+        triggerToast(data.error || 'Failed to restore selected employees.', 'error');
+      }
+    } catch (err) {
+      triggerToast('Network error restoring selected employees.', 'error');
+    }
+  };
+
+  const handleBulkPermanentDeleteSelected = async () => {
+    const ids = Array.from(selectedEmpIds);
+    if (ids.length === 0) return;
+    if (!window.confirm(`PERMANENTLY delete ${ids.length} selected employee(s) from the database? This CANNOT be undone.`)) return;
+    try {
+      const response = await fetch(`http://${window.location.hostname}:8000/api/employees/bulk-permanent-delete/`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Token ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ employee_ids: ids })
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.ok) {
+        triggerToast(data.message || `${ids.length} employee(s) permanently deleted.`);
+        setSelectedEmpIds(new Set());
+        fetchEmployees();
+        fetchTrashCount();
+      } else {
+        triggerToast(data.error || 'Failed to permanently delete selected employees.', 'error');
+      }
+    } catch (err) {
+      triggerToast('Network error permanently deleting selected employees.', 'error');
+    }
+  };
+
+  // Switch Staff to Next Incentive Period handlers (Req 11)
+  const handleOpenSwitchModal = (preferredMode = null) => {
+    const currentSrcId =
+      periodFilter === 'active'
+        ? (activePeriod ? String(activePeriod.id) : '')
+        : (periodFilter !== 'all' ? String(periodFilter) : (activePeriod ? String(activePeriod.id) : ''));
+    setSwitchSourcePeriodId(currentSrcId);
+    const otherPeriod = incentivePeriods.find(p => String(p.id) !== currentSrcId);
+    setSwitchTargetPeriodId(otherPeriod ? String(otherPeriod.id) : '');
+    if (preferredMode) {
+      setSwitchMode(preferredMode);
+    } else {
+      setSwitchMode(selectedEmpIds.size > 0 ? 'selected' : 'locations');
+    }
+    setSwitchLocations(locFilter ? [locFilter] : []);
+    setIsSwitchModalOpen(true);
+  };
+
+  const handleSwitchPeriodSubmit = async (e) => {
+    e.preventDefault();
+    if (!switchTargetPeriodId) {
+      triggerToast('Please select a target next incentive period.', 'error');
+      return;
+    }
+    const payload = {
+      target_period_id: Number(switchTargetPeriodId),
+      mode: switchMode === 'locations' ? 'location' : switchMode,
+      branch: selectedBranch || ''
+    };
+    if (switchSourcePeriodId) {
+      payload.source_period_id = Number(switchSourcePeriodId);
+    }
+    if (switchMode === 'selected') {
+      if (selectedEmpIds.size === 0) {
+        triggerToast('Please select at least one employee from the table first.', 'error');
+        return;
+      }
+      payload.employee_ids = Array.from(selectedEmpIds);
+    } else if (switchMode === 'locations') {
+      if (switchLocations.length === 0) {
+        triggerToast('Please select at least one duty location.', 'error');
+        return;
+      }
+      payload.locations = switchLocations;
+    } else {
+      payload.all_in_source = true;
+    }
+
+    setSwitchLoading(true);
+    try {
+      const response = await fetch(`http://${window.location.hostname}:8000/api/employees/switch-period/`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Token ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(payload)
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.ok) {
+        triggerToast(data.message || 'Staff switched to next incentive period successfully!');
+        setIsSwitchModalOpen(false);
+        setSelectedEmpIds(new Set());
+        fetchEmployees();
+      } else {
+        triggerToast(data.error || 'Failed to switch staff period.', 'error');
+      }
+    } catch (err) {
+      triggerToast('Network error switching staff period.', 'error');
+    } finally {
+      setSwitchLoading(false);
     }
   };
 
@@ -756,6 +967,7 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
     setImportLoading(true);
     setImportSummary(null);
     setFailedRows([]);
+    setImportBlockedError('');
 
     const uploadData = new FormData();
     uploadData.append('file', excelFile);
@@ -784,10 +996,17 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
       if (response.ok || response.status === 207) {
         setImportSummary(result ? result.summary : null);
         setFailedRows(result && result.failed_rows ? result.failed_rows : []);
-        triggerToast('Import processed!');
+        triggerToast('Import processed successfully!');
         fetchEmployees();
       } else {
-        const errMsg = (result && result.error) ? result.error : `Import failed (Server returned HTTP ${response.status})`;
+        const errMsg = (result && result.error) ? result.error : `Import blocked (Server returned HTTP ${response.status})`;
+        setImportBlockedError(errMsg);
+        if (result && result.summary) {
+          setImportSummary(result.summary);
+        }
+        if (result && Array.isArray(result.failed_rows)) {
+          setFailedRows(result.failed_rows);
+        }
         triggerToast(errMsg, 'error');
       }
     } catch (err) {
@@ -883,22 +1102,42 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
                 <Share2 size={15} />
                 <span>Copy Link</span>
               </button>
-              <button className="btn btn-secondary btn-sm" onClick={handleExportEmployees} title="Export active employees to Excel">
+              <button className="btn btn-secondary btn-sm" onClick={handleExportEmployees} title="Export current period employees to Excel">
                 <Download size={15} />
                 <span>Export Master</span>
               </button>
-              <button className="btn btn-secondary btn-sm" onClick={() => setIsImportModalOpen(true)} title="Import new staff details for incentive period">
+              <button
+                className="btn btn-secondary btn-sm"
+                onClick={() => handleOpenSwitchModal()}
+                style={{ color: '#0369a1', borderColor: '#bae6fd', backgroundColor: '#f0f9ff' }}
+                title="Switch selected or location-based staff to the next incentive period without re-adding"
+              >
+                <ArrowRightLeft size={15} />
+                <span>{selectedEmpIds.size > 0 ? `Switch Period (${selectedEmpIds.size})` : 'Switch Period'}</span>
+              </button>
+              <button className="btn btn-secondary btn-sm" onClick={() => { setImportBlockedError(''); setImportSummary(null); setFailedRows([]); setIsImportModalOpen(true); }} title="Import new staff details for incentive period">
                 <Upload size={15} />
                 <span>Excel Import</span>
               </button>
+              {selectedEmpIds.size > 0 && (
+                <button
+                  className="btn btn-secondary btn-sm"
+                  onClick={handleBulkDeleteSelected}
+                  style={{ color: '#dc2626', borderColor: '#fca5a5', backgroundColor: '#fef2f2', fontWeight: '700' }}
+                  title="Move selected employees to Trash"
+                >
+                  <Trash2 size={15} />
+                  <span>Delete Selected ({selectedEmpIds.size})</span>
+                </button>
+              )}
               <button 
                 className="btn btn-secondary btn-sm" 
                 onClick={handleBulkTrash} 
                 style={{ color: '#b45309', borderColor: '#fde68a', backgroundColor: '#fffbeb' }}
-                title="Move current staff to trash to clear frontend for new incentive period import (preserves in DB)"
+                title="Move current period staff to trash to clear frontend for new incentive period import (preserves in DB)"
               >
                 <Trash2 size={15} />
-                <span>Move to Trash</span>
+                <span>Move All to Trash</span>
               </button>
               <button className="btn btn-primary btn-sm" onClick={() => { resetForm(); setIsAddModalOpen(true); }}>
                 <Plus size={15} />
@@ -907,6 +1146,26 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
             </>
           ) : (
             <>
+              {selectedEmpIds.size > 0 && (
+                <>
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    onClick={handleBulkRestoreSelected}
+                    style={{ color: '#059669', borderColor: '#a7f3d0', backgroundColor: '#ecfdf5', fontWeight: '700' }}
+                  >
+                    <RotateCcw size={15} />
+                    <span>Restore Selected ({selectedEmpIds.size})</span>
+                  </button>
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    onClick={handleBulkPermanentDeleteSelected}
+                    style={{ color: '#dc2626', borderColor: '#fca5a5', backgroundColor: '#fef2f2', fontWeight: '700' }}
+                  >
+                    <Trash2 size={15} />
+                    <span>Permanently Delete ({selectedEmpIds.size})</span>
+                  </button>
+                </>
+              )}
               <button 
                 className="btn btn-secondary btn-sm" 
                 onClick={handleRestoreAll}
@@ -1136,150 +1395,238 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
         <div className="card" style={{ textAlign: 'center', padding: '40px', color: 'var(--text-muted)' }}>
           No employee records found.
         </div>
-      ) : (
-        <div className="table-container">
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>Code</th>
-                <th>Employee Name</th>
-                <th>Incentive Period</th>
-                <th>Division</th>
-                <th>Level</th>
-                <th>Department</th>
-                <th>Location</th>
-                <th>Branch</th>
-                <th>Designation</th>
-                <th>Date of Joining</th>
-                <th>Status</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {employees
-                .filter(emp => !divFilter || (emp.division || '').toLowerCase() === divFilter.toLowerCase())
-                .filter(emp => !levelFilter || (emp.level || '').toUpperCase() === levelFilter.toUpperCase())
-                .map((emp) => (
-                <tr key={emp.id}>
-                  <td style={{ fontWeight: '600', color: 'var(--primary)' }}>{emp.employee_code}</td>
-                  <td style={{ fontWeight: '500' }}>{emp.name}</td>
-                  <td>
-                    <span style={{ 
-                      padding: '2px 8px', 
-                      borderRadius: '4px', 
-                      fontSize: '11px', 
-                      fontWeight: '600', 
-                      backgroundColor: 'rgba(234, 88, 12, 0.08)', 
-                      color: 'var(--accent)',
-                      display: 'inline-block'
-                    }}>
-                      {emp.period_name || emp.assignment_period || '-'}
-                    </span>
-                  </td>
-                  <td title={emp.division || '-'}><span className="cell-truncated">{emp.division || '-'}</span></td>
-                  <td>
-                    {emp.level ? (
-                      <span style={{ 
-                        padding: '2px 8px', 
-                        borderRadius: '4px', 
-                        fontSize: '11px', 
-                        fontWeight: '700', 
-                        backgroundColor: 'rgba(30, 58, 138, 0.08)', 
-                        color: 'var(--primary)', 
-                        border: '1px solid rgba(30, 58, 138, 0.2)' 
-                      }}>
-                        {emp.level}
-                      </span>
-                    ) : '-'}
-                  </td>
-                  <td>{emp.department}</td>
-                  <td>{emp.location}</td>
-                  <td title={emp.branch || '-'}><span className="cell-truncated">{emp.branch || '-'}</span></td>
-                  <td>{emp.designation}</td>
-                  <td>{emp.date_of_joining}</td>
-                  <td>
-                    <span 
-                      style={{ 
-                        display: 'inline-block', 
-                        padding: '2px 8px', 
-                        borderRadius: '4px', 
-                        fontSize: '11px', 
-                        fontWeight: '600',
-                        backgroundColor: emp.status === 'Active' ? 'rgba(16, 185, 129, 0.1)' : 'rgba(239, 68, 68, 0.1)',
-                        color: emp.status === 'Active' ? 'var(--color-a)' : 'var(--color-e)',
-                        border: emp.status === 'Active' ? '1px solid rgba(16, 185, 129, 0.2)' : '1px solid rgba(239, 68, 68, 0.2)'
-                      }}
+      ) : (() => {
+        const totalPages = Math.max(1, Math.ceil(employees.length / pageSize));
+        const safePage = Math.min(currentPage, totalPages);
+        const pagedEmployees = employees.slice((safePage - 1) * pageSize, safePage * pageSize);
+        const pageIds = pagedEmployees.map(e => e.id);
+        const allPageSelected = pageIds.length > 0 && pageIds.every(id => selectedEmpIds.has(id));
+
+        return (
+          <>
+            {selectedEmpIds.size > 0 && (
+              <div style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: '10px',
+                padding: '10px 14px',
+                marginBottom: '12px',
+                borderRadius: '8px',
+                backgroundColor: '#eff6ff',
+                border: '1px solid #bfdbfe',
+                fontSize: '13px',
+                color: '#1e3a8a'
+              }}>
+                <div>
+                  <strong>{selectedEmpIds.size}</strong> employee(s) selected.
+                  {selectedEmpIds.size < employees.length && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedEmpIds(new Set(employees.map(e => e.id)))}
+                      style={{ marginLeft: '10px', background: 'none', border: 'none', color: '#2563eb', fontWeight: '700', textDecoration: 'underline', cursor: 'pointer', fontSize: '12.5px' }}
                     >
-                      {emp.status}
-                    </span>
-                  </td>
-                  <td>
-                    <div style={{ display: 'flex', gap: '8px' }}>
-                      {viewMode === 'active' ? (
-                        <>
-                          <button 
-                            onClick={() => handleOpenDetails(emp)}
-                            style={{ background: 'none', border: 'none', color: '#0066ff', cursor: 'pointer', display: 'inline-flex', padding: '4px' }}
-                            title="Employee & Department Details"
-                          >
-                            <Eye size={16} />
-                          </button>
-                          <button 
-                            onClick={async () => {
-                              const link = `${window.location.origin}/appraise?code=${emp.employee_code}`;
-                              const success = await copyTextToClipboard(link);
-                              if (success) {
-                                triggerToast(`Link copied for ${emp.name}!`);
-                              } else {
-                                triggerToast('Failed to copy link. Please copy it manually.', 'error');
-                              }
-                            }}
-                            style={{ background: 'none', border: 'none', color: 'var(--primary)', cursor: 'pointer', display: 'inline-flex', padding: '4px' }}
-                            title="Copy Public Appraisal Link"
-                          >
-                            <Share2 size={16} />
-                          </button>
-                          <button 
-                            onClick={() => handleEditClick(emp)} 
-                            style={{ background: 'none', border: 'none', color: 'var(--accent)', cursor: 'pointer', display: 'inline-flex', padding: '4px' }}
-                            title="Edit Employee"
-                          >
-                            <Edit size={16} />
-                          </button>
-                          <button 
-                            onClick={() => handleDeleteClick(emp.id, emp.name)} 
-                            style={{ background: 'none', border: 'none', color: '#ef4444', cursor: 'pointer', display: 'inline-flex', padding: '4px' }}
-                            title="Move to Trash"
-                          >
-                            <Trash2 size={16} />
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <button 
-                            onClick={() => handleRestoreClick(emp.id, emp.name)} 
-                            style={{ background: 'none', border: 'none', color: '#10b981', cursor: 'pointer', display: 'inline-flex', padding: '4px' }}
-                            title="Restore to Active Directory"
-                          >
-                            <RotateCcw size={16} />
-                          </button>
-                          <button 
-                            onClick={() => handlePermanentDelete(emp.id, emp.name)} 
-                            style={{ background: 'none', border: 'none', color: '#ef4444', cursor: 'pointer', display: 'inline-flex', padding: '4px' }}
-                            title="Delete Permanently from Database"
-                          >
-                            <Trash2 size={16} />
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+                      Select all {employees.length} matching staff
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedEmpIds(new Set())}
+                  style={{ background: 'none', border: 'none', color: '#475569', fontWeight: '600', cursor: 'pointer', fontSize: '12px' }}
+                >
+                  Clear selection
+                </button>
+              </div>
+            )}
+
+            <div className="table-container">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: '36px', textAlign: 'center' }}>
+                      <input
+                        type="checkbox"
+                        checked={allPageSelected}
+                        title="Select all on this page"
+                        onChange={(e) => {
+                          setSelectedEmpIds(prev => {
+                            const next = new Set(prev);
+                            if (e.target.checked) {
+                              pageIds.forEach(id => next.add(id));
+                            } else {
+                              pageIds.forEach(id => next.delete(id));
+                            }
+                            return next;
+                          });
+                        }}
+                        style={{ cursor: 'pointer', width: '15px', height: '15px' }}
+                      />
+                    </th>
+                    <th>Code</th>
+                    <th>Employee Name</th>
+                    <th>Incentive Period</th>
+                    <th>Division</th>
+                    <th>Level</th>
+                    <th>Department</th>
+                    <th>Location</th>
+                    <th>Branch</th>
+                    <th>Designation</th>
+                    <th>Date of Joining</th>
+                    <th>Status</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {pagedEmployees.map((emp) => (
+                    <tr key={emp.id} style={{ backgroundColor: selectedEmpIds.has(emp.id) ? '#eff6ff' : undefined }}>
+                      <td style={{ textAlign: 'center' }}>
+                        <input
+                          type="checkbox"
+                          checked={selectedEmpIds.has(emp.id)}
+                          onChange={(e) => {
+                            setSelectedEmpIds(prev => {
+                              const next = new Set(prev);
+                              if (e.target.checked) next.add(emp.id);
+                              else next.delete(emp.id);
+                              return next;
+                            });
+                          }}
+                          style={{ cursor: 'pointer', width: '15px', height: '15px' }}
+                        />
+                      </td>
+                      <td style={{ fontWeight: '600', color: 'var(--primary)' }}>{emp.employee_code}</td>
+                      <td style={{ fontWeight: '500' }}>{emp.name}</td>
+                      <td>
+                        <span style={{ 
+                          padding: '2px 8px', 
+                          borderRadius: '4px', 
+                          fontSize: '11px', 
+                          fontWeight: '600', 
+                          backgroundColor: 'rgba(234, 88, 12, 0.08)', 
+                          color: 'var(--accent)',
+                          display: 'inline-block'
+                        }}>
+                          {emp.period_name || emp.assignment_period || '-'}
+                        </span>
+                      </td>
+                      <td title={emp.division || '-'}><span className="cell-truncated">{emp.division || '-'}</span></td>
+                      <td>
+                        {emp.level ? (
+                          <span style={{ 
+                            padding: '2px 8px', 
+                            borderRadius: '4px', 
+                            fontSize: '11px', 
+                            fontWeight: '700', 
+                            backgroundColor: 'rgba(30, 58, 138, 0.08)', 
+                            color: 'var(--primary)', 
+                            border: '1px solid rgba(30, 58, 138, 0.2)' 
+                          }}>
+                            {emp.level}
+                          </span>
+                        ) : '-'}
+                      </td>
+                      <td>{emp.department}</td>
+                      <td>{emp.location}</td>
+                      <td title={emp.branch || '-'}><span className="cell-truncated">{emp.branch || '-'}</span></td>
+                      <td>{emp.designation}</td>
+                      <td>{emp.date_of_joining}</td>
+                      <td>
+                        <span 
+                          style={{ 
+                            display: 'inline-block', 
+                            padding: '2px 8px', 
+                            borderRadius: '4px', 
+                            fontSize: '11px', 
+                            fontWeight: '600',
+                            backgroundColor: emp.status === 'Active' ? 'rgba(16, 185, 129, 0.1)' : 'rgba(239, 68, 68, 0.1)',
+                            color: emp.status === 'Active' ? 'var(--color-a)' : 'var(--color-e)',
+                            border: emp.status === 'Active' ? '1px solid rgba(16, 185, 129, 0.2)' : '1px solid rgba(239, 68, 68, 0.2)'
+                          }}
+                        >
+                          {emp.status}
+                        </span>
+                      </td>
+                      <td>
+                        <div style={{ display: 'flex', gap: '8px' }}>
+                          {viewMode === 'active' ? (
+                            <>
+                              <button 
+                                onClick={() => handleOpenDetails(emp)}
+                                style={{ background: 'none', border: 'none', color: '#0066ff', cursor: 'pointer', display: 'inline-flex', padding: '4px' }}
+                                title="Employee & Department Details"
+                              >
+                                <Eye size={16} />
+                              </button>
+                              <button 
+                                onClick={async () => {
+                                  const link = `${window.location.origin}/appraise?code=${emp.employee_code}`;
+                                  const success = await copyTextToClipboard(link);
+                                  if (success) {
+                                    triggerToast(`Link copied for ${emp.name}!`);
+                                  } else {
+                                    triggerToast('Failed to copy link. Please copy it manually.', 'error');
+                                  }
+                                }}
+                                style={{ background: 'none', border: 'none', color: 'var(--primary)', cursor: 'pointer', display: 'inline-flex', padding: '4px' }}
+                                title="Copy Public Appraisal Link"
+                              >
+                                <Share2 size={16} />
+                              </button>
+                              <button 
+                                onClick={() => handleEditClick(emp)} 
+                                style={{ background: 'none', border: 'none', color: 'var(--accent)', cursor: 'pointer', display: 'inline-flex', padding: '4px' }}
+                                title="Edit Employee"
+                              >
+                                <Edit size={16} />
+                              </button>
+                              <button 
+                                onClick={() => handleDeleteClick(emp.id, emp.name)} 
+                                style={{ background: 'none', border: 'none', color: '#ef4444', cursor: 'pointer', display: 'inline-flex', padding: '4px' }}
+                                title="Move to Trash"
+                              >
+                                <Trash2 size={16} />
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button 
+                                onClick={() => handleRestoreClick(emp.id, emp.name)} 
+                                style={{ background: 'none', border: 'none', color: '#10b981', cursor: 'pointer', display: 'inline-flex', padding: '4px' }}
+                                title="Restore to Active Directory"
+                              >
+                                <RotateCcw size={16} />
+                              </button>
+                              <button 
+                                onClick={() => handlePermanentDelete(emp.id, emp.name)} 
+                                style={{ background: 'none', border: 'none', color: '#ef4444', cursor: 'pointer', display: 'inline-flex', padding: '4px' }}
+                                title="Delete Permanently from Database"
+                              >
+                                <Trash2 size={16} />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <PaginationBar
+              currentPage={safePage}
+              pageSize={pageSize}
+              totalItems={employees.length}
+              onPageChange={setCurrentPage}
+              onPageSizeChange={(sz) => {
+                setPageSize(sz);
+                setCurrentPage(1);
+              }}
+            />
+          </>
+        );
+      })()}
 
       {/* Add Employee Modal */}
       {isAddModalOpen && (
@@ -1334,39 +1681,60 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
                 </div>
                 <div className="form-group">
                   <label className="form-label">Division</label>
-                  <input
-                    type="text"
+                  <select
                     name="division"
                     className="form-control"
-                    placeholder="e.g. OFFICE AND ADMINISTRATION- PI"
                     value={formData.division || ''}
                     onChange={handleInputChange}
-                  />
+                    style={{ fontSize: '13px', padding: '6px 10px', color: '#000000', backgroundColor: '#ffffff', borderColor: 'var(--border-color)' }}
+                  >
+                    <option value="">-- Select Division --</option>
+                    {divisions.map(d => (
+                      <option key={d} value={d}>{d}</option>
+                    ))}
+                    {formData.division && !divisions.includes(formData.division) && (
+                      <option value={formData.division}>{formData.division}</option>
+                    )}
+                  </select>
                 </div>
               </div>
 
               <div className="grid-cols-2" style={{ gap: '12px' }}>
                 <div className="form-group">
                   <label className="form-label">Category</label>
-                  <input
-                    type="text"
+                  <select
                     name="category"
                     className="form-control"
-                    placeholder="e.g. Staff, Permanent, Technical"
                     value={formData.category || ''}
                     onChange={handleInputChange}
-                  />
+                    style={{ fontSize: '13px', padding: '6px 10px', color: '#000000', backgroundColor: '#ffffff', borderColor: 'var(--border-color)' }}
+                  >
+                    <option value="">-- Select Category --</option>
+                    {categories.map(c => (
+                      <option key={c} value={c}>{c}</option>
+                    ))}
+                    {formData.category && !categories.includes(formData.category) && (
+                      <option value={formData.category}>{formData.category}</option>
+                    )}
+                  </select>
                 </div>
                 <div className="form-group">
                   <label className="form-label">Staff Level (Level 1)</label>
-                  <input
-                    type="text"
+                  <select
                     name="level"
                     className="form-control"
-                    placeholder="e.g. MAN, SUP, LOW, MID"
                     value={formData.level || ''}
                     onChange={handleInputChange}
-                  />
+                    style={{ fontSize: '13px', padding: '6px 10px', color: '#000000', backgroundColor: '#ffffff', borderColor: 'var(--border-color)' }}
+                  >
+                    <option value="">-- Select Level --</option>
+                    {levels.map(l => (
+                      <option key={l} value={l}>{l}</option>
+                    ))}
+                    {formData.level && !levels.includes(formData.level) && (
+                      <option value={formData.level}>{formData.level}</option>
+                    )}
+                  </select>
                 </div>
               </div>
 
@@ -1423,14 +1791,22 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
 
                 <div className="form-group">
                   <label className="form-label">Designation</label>
-                  <input
-                    type="text"
+                  <select
                     name="designation"
                     className="form-control"
-                    value={formData.designation}
+                    value={formData.designation || ''}
                     onChange={handleInputChange}
                     required
-                  />
+                    style={{ fontSize: '13px', padding: '6px 10px', color: '#000000', backgroundColor: '#ffffff', borderColor: 'var(--border-color)' }}
+                  >
+                    <option value="">-- Select Designation --</option>
+                    {desigs.map(d => (
+                      <option key={d} value={d}>{d}</option>
+                    ))}
+                    {formData.designation && !desigs.includes(formData.designation) && (
+                      <option value={formData.designation}>{formData.designation}</option>
+                    )}
+                  </select>
                 </div>
               </div>
 
@@ -1690,39 +2066,60 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
                 </div>
                 <div className="form-group">
                   <label className="form-label">Division</label>
-                  <input
-                    type="text"
+                  <select
                     name="division"
                     className="form-control"
-                    placeholder="e.g. OFFICE AND ADMINISTRATION- PI"
                     value={formData.division || ''}
                     onChange={handleInputChange}
-                  />
+                    style={{ fontSize: '13px', padding: '6px 10px', color: '#000000', backgroundColor: '#ffffff', borderColor: 'var(--border-color)' }}
+                  >
+                    <option value="">-- Select Division --</option>
+                    {divisions.map(d => (
+                      <option key={d} value={d}>{d}</option>
+                    ))}
+                    {formData.division && !divisions.includes(formData.division) && (
+                      <option value={formData.division}>{formData.division}</option>
+                    )}
+                  </select>
                 </div>
               </div>
 
               <div className="grid-cols-2" style={{ gap: '12px' }}>
                 <div className="form-group">
                   <label className="form-label">Category</label>
-                  <input
-                    type="text"
+                  <select
                     name="category"
                     className="form-control"
-                    placeholder="e.g. Staff, Permanent, Technical"
                     value={formData.category || ''}
                     onChange={handleInputChange}
-                  />
+                    style={{ fontSize: '13px', padding: '6px 10px', color: '#000000', backgroundColor: '#ffffff', borderColor: 'var(--border-color)' }}
+                  >
+                    <option value="">-- Select Category --</option>
+                    {categories.map(c => (
+                      <option key={c} value={c}>{c}</option>
+                    ))}
+                    {formData.category && !categories.includes(formData.category) && (
+                      <option value={formData.category}>{formData.category}</option>
+                    )}
+                  </select>
                 </div>
                 <div className="form-group">
                   <label className="form-label">Staff Level (Level 1)</label>
-                  <input
-                    type="text"
+                  <select
                     name="level"
                     className="form-control"
-                    placeholder="e.g. MAN, SUP, LOW, MID"
                     value={formData.level || ''}
                     onChange={handleInputChange}
-                  />
+                    style={{ fontSize: '13px', padding: '6px 10px', color: '#000000', backgroundColor: '#ffffff', borderColor: 'var(--border-color)' }}
+                  >
+                    <option value="">-- Select Level --</option>
+                    {levels.map(l => (
+                      <option key={l} value={l}>{l}</option>
+                    ))}
+                    {formData.level && !levels.includes(formData.level) && (
+                      <option value={formData.level}>{formData.level}</option>
+                    )}
+                  </select>
                 </div>
               </div>
 
@@ -1779,14 +2176,22 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
 
                 <div className="form-group">
                   <label className="form-label">Designation</label>
-                  <input
-                    type="text"
+                  <select
                     name="designation"
                     className="form-control"
-                    value={formData.designation}
+                    value={formData.designation || ''}
                     onChange={handleInputChange}
                     required
-                  />
+                    style={{ fontSize: '13px', padding: '6px 10px', color: '#000000', backgroundColor: '#ffffff', borderColor: 'var(--border-color)' }}
+                  >
+                    <option value="">-- Select Designation --</option>
+                    {desigs.map(d => (
+                      <option key={d} value={d}>{d}</option>
+                    ))}
+                    {formData.designation && !desigs.includes(formData.designation) && (
+                      <option value={formData.designation}>{formData.designation}</option>
+                    )}
+                  </select>
                 </div>
               </div>
 
@@ -2034,40 +2439,56 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
               </div>
             </form>
 
-            {importSummary && (
-              <div style={{ marginTop: '24px', borderTop: '1px solid var(--border-color)', paddingTop: '20px', textAlign: 'left' }}>
-                <h3 style={{ fontSize: '14px', marginBottom: '12px', color: 'var(--primary)' }}>Import Results Summary</h3>
-                <div className="grid-cols-2" style={{ gap: '12px', fontSize: '13px', marginBottom: '16px' }}>
-                  <div>Total Rows Found: <strong>{importSummary.total_processed}</strong></div>
-                  <div>Successfully Imported: <strong style={{ color: 'var(--color-a)' }}>{importSummary.successfully_imported}</strong></div>
-                  <div>Skipped (Duplicates): <strong style={{ color: 'var(--color-d)' }}>{importSummary.skipped_duplicates}</strong></div>
-                  <div>Failed Rows: <strong style={{ color: 'var(--color-e)' }}>{importSummary.failed}</strong></div>
+            {importBlockedError && (
+              <div style={{ marginTop: '18px', padding: '14px 16px', backgroundColor: '#fef2f2', border: '1px solid #fca5a5', borderRadius: '8px', color: '#991b1b', fontSize: '13px', textAlign: 'left' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: '800', marginBottom: '4px' }}>
+                  <AlertCircle size={17} color="#dc2626" />
+                  <span>Upload Blocked — Mismatches Found (0 records imported)</span>
                 </div>
+                <div>{importBlockedError}</div>
+              </div>
+            )}
+
+            {(importSummary || failedRows.length > 0) && (
+              <div style={{ marginTop: '20px', borderTop: '1px solid var(--border-color)', paddingTop: '18px', textAlign: 'left' }}>
+                {importSummary && (
+                  <>
+                    <h3 style={{ fontSize: '14px', marginBottom: '12px', color: importBlockedError ? '#dc2626' : 'var(--primary)' }}>
+                      {importBlockedError ? 'Validation Failure Summary' : 'Import Results Summary'}
+                    </h3>
+                    <div className="grid-cols-2" style={{ gap: '12px', fontSize: '13px', marginBottom: '16px' }}>
+                      <div>Total Rows Checked: <strong>{importSummary.total_processed}</strong></div>
+                      <div>Successfully Imported: <strong style={{ color: 'var(--color-a)' }}>{importSummary.successfully_imported}</strong></div>
+                      <div>Skipped (Duplicates): <strong style={{ color: 'var(--color-d)' }}>{importSummary.skipped_duplicates}</strong></div>
+                      <div>Mismatch / Failed Rows: <strong style={{ color: 'var(--color-e)' }}>{importSummary.failed}</strong></div>
+                    </div>
+                  </>
+                )}
 
                 {failedRows.length > 0 && (
                   <div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
-                      <h4 style={{ fontSize: '13px', color: '#ef4444' }}>Failed Rows Detail</h4>
+                      <h4 style={{ fontSize: '13px', color: '#ef4444', margin: 0 }}>Mismatched / Invalid Rows ({failedRows.length})</h4>
                       <button className="btn btn-secondary btn-sm" onClick={exportErrorReport} style={{ padding: '4px 8px', fontSize: '11px' }}>
                         <Download size={12} />
                         <span>Export Error Report</span>
                       </button>
                     </div>
-                    <div className="table-container" style={{ maxHeight: '180px', overflowY: 'auto' }}>
+                    <div className="table-container" style={{ maxHeight: '200px', overflowY: 'auto' }}>
                       <table className="data-table" style={{ fontSize: '12px' }}>
                         <thead>
                           <tr>
                             <th style={{ padding: '8px' }}>Row</th>
                             <th style={{ padding: '8px' }}>Code</th>
-                            <th style={{ padding: '8px' }}>Reason</th>
+                            <th style={{ padding: '8px' }}>Mismatch / Error Reason</th>
                           </tr>
                         </thead>
                         <tbody>
                           {failedRows.map((f, idx) => (
                             <tr key={idx}>
                               <td style={{ padding: '8px' }}>{f.row}</td>
-                              <td style={{ padding: '8px', color: 'var(--color-e)' }}>{f.code || 'N/A'}</td>
-                              <td style={{ padding: '8px', color: 'var(--text-muted)' }}>{f.reason}</td>
+                              <td style={{ padding: '8px', color: 'var(--color-e)', fontWeight: '600' }}>{f.code || 'N/A'}</td>
+                              <td style={{ padding: '8px', color: '#991b1b' }}>{f.reason}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -2079,7 +2500,7 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
             )}
 
             <div className="modal-actions" style={{ marginTop: '20px' }}>
-              <button type="button" className="btn btn-secondary" onClick={() => { setIsImportModalOpen(false); setImportSummary(null); setExcelFile(null); setFailedRows([]); }}>Close</button>
+              <button type="button" className="btn btn-secondary" onClick={() => { setIsImportModalOpen(false); setImportSummary(null); setImportBlockedError(''); setExcelFile(null); setFailedRows([]); }}>Close</button>
             </div>
           </div>
         </div>
@@ -2135,14 +2556,13 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
               </div>
 
               <div className="form-group" style={{ marginBottom: '10px' }}>
-                <label className="form-label" style={{ fontSize: '12px' }}>Departments (Comma Separated)</label>
+                <label className="form-label" style={{ fontSize: '12px' }}>Departments (Comma Separated, Optional — Location tagging alone grants staff access)</label>
                 <input
                   type="text"
                   className="form-control"
-                  placeholder="e.g. Nursing, Pharmacy, OPD"
+                  placeholder="Optional if Locations are tagged (e.g. Nursing, Pharmacy)"
                   value={deptAdminForm.departments}
                   onChange={(e) => setDeptAdminForm({ ...deptAdminForm, departments: e.target.value })}
-                  required
                 />
               </div>
 
@@ -2251,6 +2671,163 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
             <div className="modal-actions" style={{ marginTop: '20px' }}>
               <button type="button" className="btn btn-secondary" onClick={() => setIsDeptAdminModalOpen(false)}>Close</button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Switch Staff to Next Incentive Period Modal (Req 11) */}
+      {isSwitchModalOpen && (
+        <div className="modal-overlay" onClick={() => setIsSwitchModalOpen(false)}>
+          <div className="modal-content" style={{ maxWidth: '620px', width: '92%' }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <h2 className="modal-title" style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: 0 }}>
+                <ArrowRightLeft size={19} color="#0369a1" />
+                <span>Switch Staff to Next Incentive Period</span>
+              </h2>
+              <button
+                type="button"
+                onClick={handleExportEmployees}
+                className="btn btn-secondary btn-sm"
+                style={{ fontSize: '11.5px', padding: '5px 10px', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                title="Download Excel backup of current period staff"
+              >
+                <Download size={13} />
+                <span>Export Current Period Excel</span>
+              </button>
+            </div>
+
+            <div style={{ padding: '10px 14px', backgroundColor: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: '8px', fontSize: '12.5px', color: '#0c4a6e', marginBottom: '16px', lineHeight: 1.5 }}>
+              Employee Master stays common — switching links existing staff to the target period without creating duplicate employee records, while preserving all prior period records &amp; exports.
+            </div>
+
+            <form onSubmit={handleSwitchPeriodSubmit}>
+              <div className="form-group" style={{ marginBottom: '14px' }}>
+                <label className="form-label" style={{ fontWeight: '700', marginBottom: '8px', display: 'block' }}>
+                  1. Choose Staff Selection Method
+                </label>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px' }}>
+                  {[
+                    { key: 'selected', label: `Selected Staff (${selectedEmpIds.size})`, sub: 'Checked table rows' },
+                    { key: 'locations', label: 'By Duty Location', sub: 'One or more locations' },
+                    { key: 'all_in_period', label: 'All in Source Period', sub: 'Entire current roster' }
+                  ].map(opt => (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() => setSwitchMode(opt.key)}
+                      style={{
+                        padding: '10px 8px',
+                        borderRadius: '8px',
+                        border: switchMode === opt.key ? '2px solid #0284c7' : '1px solid var(--border-color)',
+                        backgroundColor: switchMode === opt.key ? '#e0f2fe' : '#ffffff',
+                        color: switchMode === opt.key ? '#0c4a6e' : '#334155',
+                        cursor: 'pointer',
+                        textAlign: 'left'
+                      }}
+                    >
+                      <div style={{ fontWeight: '700', fontSize: '12.5px' }}>{opt.label}</div>
+                      <div style={{ fontSize: '11px', opacity: 0.8, marginTop: '2px' }}>{opt.sub}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {switchMode === 'selected' && selectedEmpIds.size === 0 && (
+                <div style={{ padding: '10px 12px', backgroundColor: '#fffbeb', border: '1px solid #fde68a', borderRadius: '6px', color: '#92400e', fontSize: '12px', marginBottom: '14px' }}>
+                  No staff checkboxes are currently selected in the table. Either close this popup and check rows, or choose <strong>By Duty Location</strong> / <strong>All in Source Period</strong>.
+                </div>
+              )}
+
+              {switchMode === 'locations' && (
+                <div className="form-group" style={{ marginBottom: '14px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                    <label className="form-label" style={{ margin: 0, fontWeight: '700' }}>
+                      Select Duty Locations ({switchLocations.length} selected)
+                    </label>
+                    <div style={{ display: 'flex', gap: '8px' }}>
+                      <button type="button" onClick={() => setSwitchLocations([...locs])} style={{ background: 'none', border: 'none', color: '#0284c7', fontSize: '11.5px', fontWeight: '700', cursor: 'pointer' }}>
+                        Select All
+                      </button>
+                      <button type="button" onClick={() => setSwitchLocations([])} style={{ background: 'none', border: 'none', color: '#64748b', fontSize: '11.5px', fontWeight: '600', cursor: 'pointer' }}>
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+                  <div style={{ maxHeight: '160px', overflowY: 'auto', border: '1px solid var(--border-color)', borderRadius: '8px', padding: '10px', display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(170px, 1fr))', gap: '6px', backgroundColor: '#f8fafc' }}>
+                    {locs.length === 0 ? (
+                      <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>No locations available.</span>
+                    ) : (
+                      locs.map(locName => {
+                        const checked = switchLocations.includes(locName);
+                        return (
+                          <label key={locName} style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', cursor: 'pointer', padding: '4px 6px', borderRadius: '5px', backgroundColor: checked ? '#e0f2fe' : '#ffffff', border: `1px solid ${checked ? '#7dd3fc' : '#e2e8f0'}` }}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                if (e.target.checked) setSwitchLocations(prev => [...prev, locName]);
+                                else setSwitchLocations(prev => prev.filter(l => l !== locName));
+                              }}
+                            />
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={locName}>{locName}</span>
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className="grid-cols-2" style={{ gap: '12px', marginBottom: '16px' }}>
+                <div className="form-group" style={{ marginBottom: 0 }}>
+                  <label className="form-label" style={{ fontWeight: '700' }}>Source Period (Optional Filter)</label>
+                  <select
+                    className="form-control"
+                    value={switchSourcePeriodId}
+                    onChange={(e) => setSwitchSourcePeriodId(e.target.value)}
+                    style={{ fontSize: '13px', color: '#000000', backgroundColor: '#ffffff' }}
+                  >
+                    <option value="">-- Any / All Periods --</option>
+                    {incentivePeriods.map(p => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} {p.is_active ? '★ Active' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="form-group" style={{ marginBottom: 0 }}>
+                  <label className="form-label" style={{ fontWeight: '700', color: '#0369a1' }}>Target Next Incentive Period *</label>
+                  <select
+                    className="form-control"
+                    value={switchTargetPeriodId}
+                    onChange={(e) => setSwitchTargetPeriodId(e.target.value)}
+                    required
+                    style={{ fontSize: '13px', color: '#000000', backgroundColor: '#ffffff', borderColor: '#0284c7' }}
+                  >
+                    <option value="">-- Select Next Period --</option>
+                    {incentivePeriods.map(p => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} {p.is_active ? '★ Active' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="modal-actions">
+                <button type="button" className="btn btn-secondary" onClick={() => setIsSwitchModalOpen(false)}>Cancel</button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={switchLoading || !switchTargetPeriodId || (switchMode === 'selected' && selectedEmpIds.size === 0) || (switchMode === 'locations' && switchLocations.length === 0)}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                >
+                  <ArrowRightLeft size={15} />
+                  <span>{switchLoading ? 'Switching...' : 'Switch Staff to Target Period'}</span>
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

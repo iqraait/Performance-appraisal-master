@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 from django.shortcuts import render
 from django.http import HttpResponse
 from django.utils import timezone
+from django.db import transaction
 from django.db.models import Count, Avg, Q
 from django.contrib.auth.models import User
 from rest_framework import viewsets, status, permissions
@@ -19,18 +20,18 @@ from rest_framework.authtoken.models import Token
 from rest_framework.authtoken.views import ObtainAuthToken
 
 from .models import (
-    Employee, Appraisal, Branch, DepartmentAdmin, TrainingEmployee, TrainingPeriod,
+    Employee, Appraisal, Branch, Department, DepartmentAdmin, TrainingEmployee, TrainingPeriod,
     WhatsAppConfig, EmailConfig, TraineeAssessment,
     IncentivePeriod, DivisionRate, EmployeeLevelConfig, ExperienceLevelConfig, IncentiveRecord,
-    DutyLocation
+    DutyLocation, round_incentive_amount
 )
 from .serializers import (
     EmployeeSerializer, AppraisalSerializer, UserSerializer, 
-    BranchSerializer, DepartmentAdminSerializer, TrainingEmployeeSerializer, TrainingPeriodSerializer, WhatsAppConfigSerializer,
+    BranchSerializer, DepartmentSerializer, DepartmentAdminSerializer, TrainingEmployeeSerializer, TrainingPeriodSerializer, WhatsAppConfigSerializer,
     EmailConfigSerializer, TraineeAssessmentSerializer,
     IncentivePeriodSerializer, DivisionRateSerializer, EmployeeLevelConfigSerializer, 
     ExperienceLevelConfigSerializer, IncentiveRecordSerializer,
-    DutyLocationSerializer
+    DutyLocationSerializer, get_authority_department_for_name, can_user_approve_appraisal
 )
 from .whatsapp_service import (
     send_trainee_assessment_reminder, check_and_send_all_due_reminders,
@@ -46,7 +47,12 @@ from .email_service import (
 class IsAdminUserOrReadOnly(permissions.BasePermission):
     def has_permission(self, request, view):
         if request.user and request.user.is_authenticated:
-            return request.user.is_staff or request.user.is_superuser or hasattr(request.user, 'department_admin')
+            return (
+                request.user.is_staff
+                or request.user.is_superuser
+                or hasattr(request.user, 'department_admin')
+                or bool(get_user_authority_departments(request.user))
+            )
         return False
 
 
@@ -125,6 +131,174 @@ def matches_exact_location(emp_loc, allowed_locs):
             if al_raw in emp_tokens or (al_clean and al_clean in emp_tokens):
                 return True
     return False
+
+
+def get_active_period(branch_param=None):
+    """Returns the active IncentivePeriod scoped to branch_param if provided, with global fallback."""
+    if branch_param:
+        if isinstance(branch_param, Branch):
+            p = IncentivePeriod.objects.filter(is_active=True, branch=branch_param).first()
+            if p:
+                return p
+        else:
+            bp = str(branch_param).strip()
+            if bp:
+                p = IncentivePeriod.objects.filter(is_active=True).filter(
+                    Q(branch__name__iexact=bp) | Q(branch__id=int(bp) if bp.isdigit() else -1)
+                ).first()
+                if p:
+                    return p
+    return IncentivePeriod.objects.filter(is_active=True, branch__isnull=True).first() or IncentivePeriod.objects.filter(is_active=True).first()
+
+
+def build_period_employee_filter(period):
+    """Builds Q filter matching employees belonging to the given IncentivePeriod."""
+    if not period:
+        return Q()
+    q = Q(incentive_periods=period) | Q(incentive_period=period) | Q(assignment_period__iexact=period.name)
+    if period.months:
+        q |= Q(assignment_period__iexact=period.months)
+    return q
+
+
+def build_period_appraisal_filter(period):
+    """Builds Q filter matching appraisals belonging to the given IncentivePeriod."""
+    if not period:
+        return Q()
+    q = Q(assignment_period__iexact=period.name)
+    if period.months:
+        q |= Q(assignment_period__iexact=period.months)
+    return q
+
+
+def get_user_authority_departments(user):
+    """Returns list of department names where user is tagged as Authority Approver."""
+    if not user or not user.is_authenticated:
+        return []
+    depts = Department.objects.filter(has_authority_approval=True).filter(
+        Q(authority_approver_user=user) | Q(authority_approver_code__iexact=user.username)
+    ).values_list('name', flat=True)
+    return [d.strip() for d in depts if d and d.strip()]
+
+
+def filter_queryset_for_dept_admin(queryset, user, exclude_self=True):
+    """
+    Applies access scoping for Department Admins and Authority Approvers:
+    - Tagging is based on Location only (NO department dependency when locations are tagged).
+    - If user is tagged as Authority Approver for a department, grants access to ALL locations in that department.
+    - Excludes self-appraisal by employee_code == user.username when exclude_self=True.
+    """
+    if not user or not user.is_authenticated or user.is_superuser:
+        return queryset
+    auth_depts = get_user_authority_departments(user)
+    has_da = hasattr(user, 'department_admin')
+    if not has_da and not auth_depts:
+        return queryset
+
+    if exclude_self:
+        queryset = queryset.exclude(employee_code__iexact=user.username)
+
+    combined_q = Q()
+    has_any_rule = False
+
+    # 1. Authority Approval departments: access ALL locations belonging to those departments
+    if auth_depts:
+        has_any_rule = True
+        for ad in auth_depts:
+            combined_q |= Q(department__iexact=ad) | Q(department__icontains=ad)
+
+    # 2. DepartmentAdmin tagging: Location-only (no department dependency)
+    if has_da:
+        dept_admin = user.department_admin
+        locs = dept_admin.locations or []
+        depts = dept_admin.departments or []
+        branches = dept_admin.branches or []
+
+        if locs:
+            has_any_rule = True
+            loc_q = Q()
+            for loc in locs:
+                loc_q |= build_exact_location_filter(loc)
+            if branches:
+                br_q = Q()
+                for br in branches:
+                    br_q |= Q(branch__name__iexact=br)
+                loc_q &= br_q
+            combined_q |= loc_q
+        elif depts:
+            has_any_rule = True
+            dept_q = Q()
+            for d in depts:
+                dept_q |= Q(department__iexact=d) | Q(department__icontains=d)
+            if branches:
+                br_q = Q()
+                for br in branches:
+                    br_q |= Q(branch__name__iexact=br)
+                dept_q &= br_q
+            combined_q |= dept_q
+
+    if not has_any_rule:
+        return queryset.none()
+
+    return queryset.filter(combined_q).distinct()
+
+
+def normalize_branch_key(name):
+    if not name:
+        return ''
+    return re.sub(r'[^a-z0-9]+', ' ', str(name).lower()).strip()
+
+
+def branches_match(branch_a, branch_b):
+    if not branch_a or not branch_b:
+        return True
+    na = normalize_branch_key(branch_a)
+    nb = normalize_branch_key(branch_b)
+    if na == nb or na in nb or nb in na:
+        return True
+    # Compare distinctive tokens (excluding generic hospital words)
+    stop_words = {'iqraa', 'hospital', 'international', 'research', 'centre', 'center', 'community', 'clinic', 'clinics', 'medical', 'mss', 'speciality', 'specialty', 'branch', 'and', 'the', 'of'}
+    ta = {w for w in na.split() if len(w) > 2 and w not in stop_words}
+    tb = {w for w in nb.split() if len(w) > 2 and w not in stop_words}
+    if not ta and not tb:
+        return ('iqraa' in na and 'iqraa' in nb)
+    return bool(ta and tb and ta == tb)
+
+
+def parse_excel_date_strict(raw_val):
+    """Returns (date_obj, error_string). Rejects invalid/unparseable dates instead of silently defaulting."""
+    if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+        return None, "Date of Joining is missing"
+    if isinstance(raw_val, datetime.datetime):
+        return raw_val.date(), None
+    if isinstance(raw_val, datetime.date):
+        return raw_val, None
+    if isinstance(raw_val, (int, float)):
+        if raw_val < 1 or raw_val > 100000:
+            return None, f"Invalid numeric Excel date value: '{raw_val}'"
+        try:
+            import openpyxl.utils.datetime as op_dt
+            return op_dt.from_excel(raw_val).date(), None
+        except Exception:
+            try:
+                return datetime.date(1899, 12, 30) + datetime.timedelta(days=int(raw_val)), None
+            except Exception:
+                return None, f"Invalid Excel serial date: '{raw_val}'"
+    if isinstance(raw_val, str):
+        cleaned = raw_val.strip()
+        formats = (
+            '%Y-%m-%d', '%d-%m-%Y', '%d/%m/%Y', '%m/%d/%Y', '%Y/%m/%d',
+            '%d-%b-%Y', '%d-%b-%y', '%d/%b/%Y', '%d/%b/%y',
+            '%d-%B-%Y', '%d-%B-%y', '%d.%m.%Y', '%Y.%m.%d',
+            '%d %b %Y', '%d %B %Y', '%d-%m-%y', '%d/%m/%y'
+        )
+        for fmt in formats:
+            try:
+                return datetime.datetime.strptime(cleaned, fmt).date(), None
+            except ValueError:
+                continue
+        return None, f"Invalid date format: '{cleaned}'"
+    return None, f"Unsupported date value: '{raw_val}'"
 
 
 def parse_excel_date(raw_val):
@@ -469,24 +643,33 @@ class CustomAuthToken(ObtainAuthToken):
         departments = []
         locations = []
         branches = []
+        authority_departments = get_user_authority_departments(user)
         if user.is_superuser:
             role = 'superuser'
             branches = list(Branch.objects.values_list('name', flat=True))
-        elif hasattr(user, 'department_admin'):
+        elif hasattr(user, 'department_admin') or authority_departments:
             role = 'department_admin'
-            departments = user.department_admin.departments or []
-            locations = user.department_admin.locations or []
-            branches = user.department_admin.branches or []
+            if hasattr(user, 'department_admin'):
+                departments = list(user.department_admin.departments or [])
+                locations = list(user.department_admin.locations or [])
+                branches = list(user.department_admin.branches or [])
+            if authority_departments:
+                for ad in authority_departments:
+                    if ad not in departments:
+                        departments.append(ad)
+                if not branches:
+                    branches = list(Branch.objects.values_list('name', flat=True))
 
         return Response({
             'token': token.key,
             'user_id': user.pk,
             'username': user.username,
-            'is_staff': user.is_staff or user.is_superuser or hasattr(user, 'department_admin'),
+            'is_staff': user.is_staff or user.is_superuser or hasattr(user, 'department_admin') or bool(authority_departments),
             'role': role,
             'departments': departments,
             'locations': locations,
             'branches': branches,
+            'authority_departments': authority_departments,
             # Backwards compatibility fallback (first department or None)
             'department': departments[0] if departments else None
         })
@@ -501,22 +684,31 @@ class CurrentUserView(APIView):
         departments = []
         locations = []
         branches = []
+        authority_departments = get_user_authority_departments(user)
         if user.is_superuser:
             role = 'superuser'
             branches = list(Branch.objects.values_list('name', flat=True))
-        elif hasattr(user, 'department_admin'):
+        elif hasattr(user, 'department_admin') or authority_departments:
             role = 'department_admin'
-            departments = user.department_admin.departments or []
-            locations = user.department_admin.locations or []
-            branches = user.department_admin.branches or []
+            if hasattr(user, 'department_admin'):
+                departments = list(user.department_admin.departments or [])
+                locations = list(user.department_admin.locations or [])
+                branches = list(user.department_admin.branches or [])
+            if authority_departments:
+                for ad in authority_departments:
+                    if ad not in departments:
+                        departments.append(ad)
+                if not branches:
+                    branches = list(Branch.objects.values_list('name', flat=True))
 
         return Response({
             'username': user.username,
-            'is_staff': user.is_staff or user.is_superuser or hasattr(user, 'department_admin'),
+            'is_staff': user.is_staff or user.is_superuser or hasattr(user, 'department_admin') or bool(authority_departments),
             'role': role,
             'departments': departments,
             'locations': locations,
             'branches': branches,
+            'authority_departments': authority_departments,
             'department': departments[0] if departments else None
         })
 
@@ -588,13 +780,18 @@ class EmployeeViewSet(viewsets.ModelViewSet):
         if not dept:
             return Response({"department": ["Department is required."]}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Department admin permission check (case-insensitive)
+        # Department admin permission check (Location-first, no department dependency)
         user = request.user
         if user and user.is_authenticated and not user.is_superuser and hasattr(user, 'department_admin'):
-            allowed_depts = [d.strip().lower() for d in user.department_admin.departments]
-            req_depts = [d.strip().lower() for d in dept.split(',') if d.strip()]
-            if not any(rd in allowed_depts for rd in req_depts):
-                return Response({"department": [f"You do not have permission to add employees in department '{dept}'."]}, status=status.HTTP_403_FORBIDDEN)
+            da = user.department_admin
+            if da.locations:
+                if loc and not matches_exact_location(loc, da.locations):
+                    return Response({"location": [f"You do not have permission to add employees in location '{loc}'."]}, status=status.HTTP_403_FORBIDDEN)
+            elif da.departments:
+                allowed_depts = [d.strip().lower() for d in da.departments]
+                req_depts = [d.strip().lower() for d in dept.split(',') if d.strip()]
+                if not any(rd in allowed_depts for rd in req_depts):
+                    return Response({"department": [f"You do not have permission to add employees in department '{dept}'."]}, status=status.HTTP_403_FORBIDDEN)
 
         # Upsert: If employee with (employee_code, department, location) exists, update it!
         existing = Employee.objects.filter(employee_code=emp_code, department=dept, location=loc).first()
@@ -659,74 +856,46 @@ class EmployeeViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         queryset = super().get_queryset()
         user = self.request.user
+        branch_param = (self.request.query_params.get('branch') or '').strip()
 
-        if user and user.is_authenticated and hasattr(user, 'department_admin'):
-            queryset = queryset.exclude(employee_code=user.username)
-            dept_admin = user.department_admin
-
-            # Strict white-list: if any of department, location, or branch is untagged, grant no access
-            if not dept_admin.departments or not dept_admin.locations or not dept_admin.branches:
-                return queryset.none()
-
-            dept_filter = Q()
-            for d in dept_admin.departments:
-                dept_filter |= Q(department__iexact=d) | Q(department__icontains=d)
-            queryset = queryset.filter(dept_filter)
-
-            loc_filter = Q()
-            for loc in dept_admin.locations:
-                loc_filter |= build_exact_location_filter(loc)
-            queryset = queryset.filter(loc_filter)
-
-            br_filter = Q()
-            for br in dept_admin.branches:
-                br_filter |= Q(branch__name__iexact=br)
-            queryset = queryset.filter(br_filter)
-
-            # Restrict department admin to ONLY visible staff in the active period
-            active_p = IncentivePeriod.objects.filter(is_active=True).first()
+        if user and user.is_authenticated and not user.is_superuser and (hasattr(user, 'department_admin') or get_user_authority_departments(user)):
+            queryset = filter_queryset_for_dept_admin(queryset, user, exclude_self=True)
+            # Restrict department admin / authority approver to ONLY staff in the active period
+            active_p = get_active_period(branch_param or None)
             if active_p:
-                queryset = queryset.filter(
-                    Q(incentive_period=active_p) | 
-                    Q(assignment_period__iexact=active_p.name) | 
-                    Q(assignment_period__iexact=active_p.months)
-                )
+                queryset = queryset.filter(build_period_employee_filter(active_p)).distinct()
 
-        dept = self.request.query_params.get('department')
-        location_param = self.request.query_params.get('location')
-        branch_param = self.request.query_params.get('branch')
-        desig = self.request.query_params.get('designation')
-        status_param = self.request.query_params.get('status')
-        search = self.request.query_params.get('search')
+        dept = (self.request.query_params.get('department') or '').strip()
+        location_param = (self.request.query_params.get('location') or '').strip()
+        desig = (self.request.query_params.get('designation') or '').strip()
+        division_param = (self.request.query_params.get('division') or '').strip()
+        level_param = (self.request.query_params.get('level') or '').strip()
+        category_param = (self.request.query_params.get('category') or '').strip()
+        status_param = (self.request.query_params.get('status') or '').strip()
+        search = (self.request.query_params.get('search') or '').strip()
         period_param = self.request.query_params.get('period') or self.request.query_params.get('period_id') or self.request.query_params.get('incentive_period') or self.request.query_params.get('assignment_period')
 
         if period_param and str(period_param).strip().lower() != 'all':
-            if str(period_param).strip().lower() == 'active':
-                active_p = IncentivePeriod.objects.filter(is_active=True).first()
+            p_clean = str(period_param).strip()
+            if p_clean.lower() == 'active':
+                active_p = get_active_period(branch_param or None)
                 if active_p:
-                    queryset = queryset.filter(
-                        Q(incentive_period=active_p) | 
-                        Q(assignment_period__iexact=active_p.name) | 
-                        Q(assignment_period__iexact=active_p.months)
-                    )
-            elif str(period_param).isdigit():
-                p_obj = IncentivePeriod.objects.filter(id=int(period_param)).first()
+                    queryset = queryset.filter(build_period_employee_filter(active_p)).distinct()
+            elif p_clean.isdigit():
+                p_obj = IncentivePeriod.objects.filter(id=int(p_clean)).first()
                 if p_obj:
-                    queryset = queryset.filter(
-                        Q(incentive_period=p_obj) | 
-                        Q(assignment_period__iexact=p_obj.name) | 
-                        Q(assignment_period__iexact=p_obj.months)
-                    )
+                    queryset = queryset.filter(build_period_employee_filter(p_obj)).distinct()
                 else:
-                    queryset = queryset.filter(incentive_period_id=int(period_param))
+                    queryset = queryset.filter(Q(incentive_period_id=int(p_clean)) | Q(incentive_periods__id=int(p_clean))).distinct()
             else:
                 queryset = queryset.filter(
-                    Q(assignment_period__iexact=period_param) | 
-                    Q(incentive_period__name__iexact=period_param)
-                )
+                    Q(assignment_period__iexact=p_clean) | 
+                    Q(incentive_period__name__iexact=p_clean) |
+                    Q(incentive_periods__name__iexact=p_clean)
+                ).distinct()
 
         trashed_param = self.request.query_params.get('trashed') or self.request.query_params.get('is_trashed')
-        if getattr(self, 'action', None) in ['restore', 'permanent_delete']:
+        if getattr(self, 'action', None) in ['restore', 'permanent_delete', 'bulk_restore', 'bulk_permanent_delete']:
             pass
         elif str(trashed_param).strip().lower() in ['true', '1', 'yes']:
             queryset = queryset.filter(is_trashed=True)
@@ -743,23 +912,30 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             queryset = queryset.filter(branch__name__iexact=branch_param)
         if desig:
             queryset = queryset.filter(designation__iexact=desig)
+        if division_param:
+            queryset = queryset.filter(division__iexact=division_param)
+        if level_param:
+            queryset = queryset.filter(level__iexact=level_param)
+        if category_param:
+            queryset = queryset.filter(category__iexact=category_param)
         if status_param:
-            queryset = queryset.filter(status=status_param)
+            queryset = queryset.filter(status__iexact=status_param)
         if search:
-            clean_search = str(search).strip()
-            if clean_search:
-                search_q = (
-                    Q(employee_code__iexact=clean_search) | 
-                    Q(employee_code__icontains=clean_search) | 
-                    Q(name__icontains=clean_search)
-                )
-                if clean_search.isdigit():
-                    search_q |= Q(employee_code__iexact=clean_search.zfill(6))
-                    search_q |= Q(employee_code__iexact=clean_search.zfill(5))
-                    search_q |= Q(employee_code__iexact=clean_search.zfill(4))
-                    search_q |= Q(employee_code__endswith=clean_search)
-                queryset = queryset.filter(search_q)
-        return queryset
+            search_q = (
+                Q(employee_code__iexact=search) | 
+                Q(employee_code__icontains=search) | 
+                Q(name__icontains=search) |
+                Q(designation__icontains=search) |
+                Q(department__icontains=search) |
+                Q(location__icontains=search)
+            )
+            if search.isdigit():
+                search_q |= Q(employee_code__iexact=search.zfill(6))
+                search_q |= Q(employee_code__iexact=search.zfill(5))
+                search_q |= Q(employee_code__iexact=search.zfill(4))
+                search_q |= Q(employee_code__endswith=search)
+            queryset = queryset.filter(search_q)
+        return queryset.distinct()
 
     def perform_destroy(self, instance):
         # Soft-delete to trash: preserve in DB while removing from active frontend
@@ -809,21 +985,28 @@ class EmployeeViewSet(viewsets.ModelViewSet):
 
         qs = Employee.objects.filter(is_trashed=False)
         user = request.user
-        if user and user.is_authenticated and hasattr(user, 'department_admin'):
-            qs = qs.filter(department__in=user.department_admin.departments)
+        if user and user.is_authenticated and not user.is_superuser and hasattr(user, 'department_admin'):
+            qs = filter_queryset_for_dept_admin(qs, user, exclude_self=True)
 
         if employee_ids and isinstance(employee_ids, list):
             qs = qs.filter(id__in=employee_ids)
         elif period_id and str(period_id).strip().lower() != 'all':
             if str(period_id).isdigit():
-                qs = qs.filter(Q(incentive_period_id=int(period_id)) | Q(assignment_period=str(period_id)))
+                p_obj = IncentivePeriod.objects.filter(id=int(period_id)).first()
+                if p_obj:
+                    qs = qs.filter(build_period_employee_filter(p_obj)).distinct()
+                else:
+                    qs = qs.filter(Q(incentive_period_id=int(period_id)) | Q(assignment_period=str(period_id)))
             else:
                 qs = qs.filter(Q(assignment_period__iexact=str(period_id)) | Q(incentive_period__name__iexact=str(period_id)))
+            if branch_name:
+                qs = qs.filter(branch__name__iexact=branch_name)
         elif branch_name:
-            qs = qs.filter(branch__name=branch_name)
+            qs = qs.filter(branch__name__iexact=branch_name)
 
         now = timezone.now()
-        count = qs.update(is_trashed=True, trashed_at=now, status='Trashed')
+        emp_ids_to_trash = list(qs.values_list('id', flat=True).distinct())
+        count = Employee.objects.filter(id__in=emp_ids_to_trash).update(is_trashed=True, trashed_at=now, status='Trashed')
         return Response({
             "message": f"Successfully moved {count} employee(s) to trash.",
             "count": count
@@ -833,9 +1016,10 @@ class EmployeeViewSet(viewsets.ModelViewSet):
     def restore_all(self, request):
         qs = Employee.objects.filter(is_trashed=True)
         user = request.user
-        if user and user.is_authenticated and hasattr(user, 'department_admin'):
-            qs = qs.filter(department__in=user.department_admin.departments)
-        count = qs.update(is_trashed=False, trashed_at=None, status='Active')
+        if user and user.is_authenticated and not user.is_superuser and hasattr(user, 'department_admin'):
+            qs = filter_queryset_for_dept_admin(qs, user, exclude_self=True)
+        emp_ids = list(qs.values_list('id', flat=True).distinct())
+        count = Employee.objects.filter(id__in=emp_ids).update(is_trashed=False, trashed_at=None, status='Active')
         return Response({
             "message": f"Successfully restored {count} employee(s) to active directory.",
             "count": count
@@ -845,13 +1029,125 @@ class EmployeeViewSet(viewsets.ModelViewSet):
     def empty_trash(self, request):
         qs = Employee.objects.filter(is_trashed=True)
         user = request.user
-        if user and user.is_authenticated and hasattr(user, 'department_admin'):
-            qs = qs.filter(department__in=user.department_admin.departments)
+        if user and user.is_authenticated and not user.is_superuser and hasattr(user, 'department_admin'):
+            qs = filter_queryset_for_dept_admin(qs, user, exclude_self=True)
         count = qs.count()
         qs.delete()
         return Response({
             "message": f"Permanently deleted {count} trashed employee(s).",
             "count": count
+        }, status=status.HTTP_200_OK)
+
+    @action(detail=False, methods=['post'], url_path='bulk-restore')
+    def bulk_restore(self, request):
+        employee_ids = request.data.get('employee_ids', [])
+        if not employee_ids or not isinstance(employee_ids, list):
+            return Response({"error": "Please select at least one employee to restore."}, status=status.HTTP_400_BAD_REQUEST)
+        qs = Employee.objects.filter(id__in=employee_ids, is_trashed=True)
+        user = request.user
+        if user and user.is_authenticated and not user.is_superuser and hasattr(user, 'department_admin'):
+            qs = filter_queryset_for_dept_admin(qs, user, exclude_self=True)
+        count = qs.update(is_trashed=False, trashed_at=None, status='Active')
+        return Response({
+            "message": f"Successfully restored {count} employee(s) to active directory.",
+            "count": count
+        }, status=status.HTTP_200_OK)
+
+    @action(detail=False, methods=['post', 'delete'], url_path='bulk-permanent-delete')
+    def bulk_permanent_delete(self, request):
+        employee_ids = request.data.get('employee_ids', [])
+        if not employee_ids or not isinstance(employee_ids, list):
+            return Response({"error": "Please select at least one employee to permanently delete."}, status=status.HTTP_400_BAD_REQUEST)
+        qs = Employee.objects.filter(id__in=employee_ids)
+        user = request.user
+        if user and user.is_authenticated and not user.is_superuser and hasattr(user, 'department_admin'):
+            qs = filter_queryset_for_dept_admin(qs, user, exclude_self=True)
+        count = qs.count()
+        qs.delete()
+        return Response({
+            "message": f"Permanently deleted {count} employee(s) from database.",
+            "count": count
+        }, status=status.HTTP_200_OK)
+
+    @action(detail=False, methods=['post'], url_path='switch-period')
+    def switch_period(self, request):
+        """
+        Switches selected staff (or staff by location(s) / entire source period) to a target Incentive Period
+        while keeping Employee Master common (no duplicate employee records).
+        """
+        target_period_id = request.data.get('target_period_id')
+        source_period_id = request.data.get('source_period_id')
+        employee_ids = request.data.get('employee_ids', [])
+        locations = request.data.get('locations', [])
+        raw_mode = (request.data.get('mode') or '').strip().lower()
+        if not raw_mode:
+            if request.data.get('all_in_source'):
+                mode = 'all_in_period'
+            elif locations:
+                mode = 'location'
+            else:
+                mode = 'selected'
+        elif raw_mode in ('location', 'locations'):
+            mode = 'location'
+        else:
+            mode = raw_mode  # 'selected' | 'location' | 'all_in_period'
+        branch_name = (request.data.get('branch') or '').strip()
+
+        if not target_period_id:
+            return Response({"error": "Please select a target incentive period."}, status=status.HTTP_400_BAD_REQUEST)
+
+        target_period = IncentivePeriod.objects.filter(id=target_period_id).first()
+        if not target_period:
+            return Response({"error": "Target incentive period not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        qs = Employee.objects.filter(is_trashed=False, status='Active')
+        if branch_name:
+            qs = qs.filter(branch__name__iexact=branch_name)
+
+        if mode == 'selected':
+            if not employee_ids or not isinstance(employee_ids, list):
+                return Response({"error": "Please select at least one staff member to switch."}, status=status.HTTP_400_BAD_REQUEST)
+            qs = qs.filter(id__in=employee_ids)
+        elif mode == 'location':
+            if not locations or not isinstance(locations, list):
+                return Response({"error": "Please select at least one duty location to switch."}, status=status.HTTP_400_BAD_REQUEST)
+            if source_period_id and str(source_period_id).lower() not in ('all', ''):
+                src_p = get_active_period(branch_name) if str(source_period_id).lower() == 'active' else IncentivePeriod.objects.filter(id=source_period_id).first()
+                if src_p:
+                    qs = qs.filter(build_period_employee_filter(src_p))
+            loc_q = Q()
+            for loc in locations:
+                if loc and str(loc).strip():
+                    loc_q |= build_exact_location_filter(str(loc).strip())
+            qs = qs.filter(loc_q)
+        elif mode == 'all_in_period':
+            if source_period_id and str(source_period_id).lower() not in ('all', ''):
+                src_p = get_active_period(branch_name) if str(source_period_id).lower() == 'active' else IncentivePeriod.objects.filter(id=source_period_id).first()
+                if src_p:
+                    qs = qs.filter(build_period_employee_filter(src_p))
+        else:
+            return Response({"error": f"Invalid switch mode: '{mode}'."}, status=status.HTTP_400_BAD_REQUEST)
+
+        employees_to_switch = list(qs.distinct())
+        if not employees_to_switch:
+            return Response({"error": "No matching active staff found to switch."}, status=status.HTTP_404_NOT_FOUND)
+
+        with transaction.atomic():
+            for emp in employees_to_switch:
+                # Preserve existing period in M2M if not already tracked
+                if emp.incentive_period_id:
+                    emp.incentive_periods.add(emp.incentive_period_id)
+                # Add target period and update current period pointer
+                emp.incentive_periods.add(target_period)
+                emp.incentive_period = target_period
+                emp.assignment_period = target_period.name
+                emp.save(update_fields=['incentive_period', 'assignment_period'])
+
+        return Response({
+            "message": f"Successfully switched {len(employees_to_switch)} staff member(s) to '{target_period.name}'.",
+            "switched_count": len(employees_to_switch),
+            "target_period_id": target_period.id,
+            "target_period_name": target_period.name
         }, status=status.HTTP_200_OK)
 
     def perform_create(self, serializer):
@@ -940,48 +1236,15 @@ class EmployeeAutoFetchView(APIView):
             if not qs.exists():
                 raise Employee.DoesNotExist
 
-            # Enforce department, location, and branch restriction for department admins
+            # Enforce Location-only tagging & Authority Approval access for department admins
             user = request.user
-            if user and user.is_authenticated and hasattr(user, 'department_admin'):
+            if user and user.is_authenticated and not user.is_superuser and (hasattr(user, 'department_admin') or get_user_authority_departments(user)):
                 if code.strip().lower() == user.username.strip().lower():
                     return Response({"error": "Self-appraisal is not permitted. Department administrators cannot appraise their own assessment."}, status=status.HTTP_403_FORBIDDEN)
-                dept_admin = user.department_admin
 
-                if not dept_admin.departments:
-                    return Response({"error": "No authorized departments assigned to your administrator account."}, status=status.HTTP_403_FORBIDDEN)
-                
-                # Check if there is any record within the admin's departments
-                dept_filter_q = Q()
-                for d in dept_admin.departments:
-                    dept_filter_q |= Q(department__iexact=d) | Q(department__icontains=d)
-                allowed_qs = qs.filter(dept_filter_q)
+                allowed_qs = filter_queryset_for_dept_admin(qs, user, exclude_self=True)
                 if not allowed_qs.exists():
-                    return Response({"error": "You do not have permission to access employees outside your department."}, status=status.HTTP_403_FORBIDDEN)
-                
-                if not dept_admin.locations:
-                    return Response({"error": "No authorized duty locations assigned to your administrator account."}, status=status.HTTP_403_FORBIDDEN)
-
-                loc_filtered = []
-                for emp in allowed_qs:
-                    if matches_exact_location(emp.location, dept_admin.locations):
-                        loc_filtered.append(emp)
-                
-                if not loc_filtered:
-                    return Response({"error": "You do not have permission to access employees outside your assigned duty locations."}, status=status.HTTP_403_FORBIDDEN)
-                allowed_qs = Employee.objects.filter(id__in=[e.id for e in loc_filtered])
-
-                if not dept_admin.branches:
-                    return Response({"error": "No authorized hospital branches assigned to your administrator account."}, status=status.HTTP_403_FORBIDDEN)
-
-                br_filtered = []
-                for emp in allowed_qs:
-                    emp_br = (emp.branch.name if emp.branch else "").lower()
-                    if any(ab.lower() in emp_br for ab in dept_admin.branches):
-                        br_filtered.append(emp)
-
-                if not br_filtered:
-                    return Response({"error": "You do not have permission to access employees outside your assigned branches."}, status=status.HTTP_403_FORBIDDEN)
-                allowed_qs = Employee.objects.filter(id__in=[e.id for e in br_filtered])
+                    return Response({"error": "You do not have permission to access employees outside your assigned duty locations / authority scope."}, status=status.HTTP_403_FORBIDDEN)
 
                 active_allowed = allowed_qs.filter(status='Active')
                 employee = active_allowed.first() or allowed_qs.first()
@@ -994,12 +1257,14 @@ class EmployeeAutoFetchView(APIView):
             if employee.status != 'Active':
                 return Response({"error": "Employee is inactive"}, status=status.HTTP_400_BAD_REQUEST)
 
+            active_p = get_active_period(branch_param or (employee.branch.name if employee.branch else None))
+
             # For department admin, ensure the employee belongs to the active period
-            if user and user.is_authenticated and hasattr(user, 'department_admin'):
-                active_p = IncentivePeriod.objects.filter(is_active=True).first()
+            if user and user.is_authenticated and not user.is_superuser and (hasattr(user, 'department_admin') or get_user_authority_departments(user)):
                 if active_p:
                     period_match = (
                         employee.incentive_period_id == active_p.id or
+                        employee.incentive_periods.filter(id=active_p.id).exists() or
                         (employee.assignment_period and (
                             employee.assignment_period.strip().lower() == active_p.name.strip().lower() or
                             employee.assignment_period.strip().lower() == (active_p.months or '').strip().lower()
@@ -1064,7 +1329,7 @@ class EmployeeAutoFetchView(APIView):
                 max_allowed = max(1, (scope_staff + 1) // 2)
                 threshold_label = '2.25 - 3.0 (75% - 100%)'
 
-            active_p = IncentivePeriod.objects.filter(is_active=True).first()
+            active_p = get_active_period(branch_param or (branch_obj.name if branch_obj else None))
 
             def count_restricted(scope_field, scope_val, thr_score, thr_marks):
                 if not scope_val:
@@ -1103,6 +1368,8 @@ class EmployeeAutoFetchView(APIView):
             if active_p and (not data.get('assignment_period') or data.get('assignment_period') in ['Annual', 'Monthly', 'Quarterly', 'Semi-Annual']):
                 data['assignment_period'] = active_p.name
             data['active_period_name'] = active_p.name if active_p else None
+            data['min_eligibility_marks'] = float(active_p.min_eligibility_marks or 0.0) if active_p else 0.0
+            data['min_eligibility_score'] = round((data['min_eligibility_marks'] * 3.0) / 100.0, 2)
             data['department_total_active'] = dept_total_active
             data['department_existing_ab'] = dept_existing
             data['location_total_active'] = loc_total_active
@@ -1152,207 +1419,248 @@ class ExcelImportView(APIView):
         }
 
         indices = get_column_indices(headers, col_mapping)
-        required_keys = ['employee_code', 'name', 'department']
-        for rk in required_keys:
-            if rk not in indices:
-                return Response({
-                    "error": f"Missing required column matching: {rk.replace('_', ' ').title()}. Please check Excel headers."
-                }, status=status.HTTP_400_BAD_REQUEST)
+        required_keys = ['employee_code', 'name', 'department', 'date_of_joining', 'designation', 'location']
+        missing_cols = [rk.replace('_', ' ').title() for rk in required_keys if rk not in indices]
+        if missing_cols:
+            return Response({
+                "blocked": True,
+                "error": f"Upload blocked due to Excel column mismatch. Missing required column(s): {', '.join(missing_cols)}. Please use the official Employee Master template.",
+                "failed_rows": [{"row": 1, "code": "HEADER", "reason": f"Missing required column(s): {', '.join(missing_cols)}"}]
+            }, status=status.HTTP_400_BAD_REQUEST)
 
-        # Target incentive period from request data or query param, or active period
+        # Target incentive period from request data or query param, or branch-aware active period
         period_param = request.data.get('period_id') or request.query_params.get('period_id') or request.data.get('period')
         target_period = None
         if period_param:
             if str(period_param).isdigit():
                 target_period = IncentivePeriod.objects.filter(id=int(period_param)).first()
+            elif str(period_param).strip().lower() == 'active':
+                target_period = get_active_period(selected_branch)
             else:
                 target_period = IncentivePeriod.objects.filter(name__iexact=str(period_param)).first()
         if not target_period:
-            target_period = IncentivePeriod.objects.filter(is_active=True).first()
+            target_period = get_active_period(selected_branch)
 
         period_name_str = target_period.name if target_period else 'Annual'
 
-        # Process rows
-        success_count = 0
-        skipped_count = 0
+        # =====================================================================
+        # PHASE 1: STRICT UPFRONT VALIDATION (BLOCK ENTIRE UPLOAD ON ANY MISMATCH)
+        # =====================================================================
+        validated_rows = []
         failed_rows = []
-        imported_meta = {} # dept -> {'locations': set(), 'branches': set()}
-        
+        seen_keys = {}  # (emp_code_lower, dept_lower, loc_lower) -> first_row_num
+        non_empty_count = 0
+
         row_num = 1
         for row_data in rows:
             row_num += 1
-            # Skip completely empty rows
-            if not any(row_data):
+            if not any(cell is not None and str(cell).strip() != '' for cell in row_data):
                 continue
-            
-            emp_code = ""
-            name = ""
-            try:
-                raw_code = row_data[indices['employee_code']] if indices.get('employee_code') is not None and indices['employee_code'] < len(row_data) else ""
-                if isinstance(raw_code, float) and raw_code.is_integer():
-                    emp_code = str(int(raw_code)).strip()
+            non_empty_count += 1
+
+            raw_code = row_data[indices['employee_code']] if indices.get('employee_code') is not None and indices['employee_code'] < len(row_data) else ""
+            if isinstance(raw_code, float) and raw_code.is_integer():
+                emp_code = str(int(raw_code)).strip()
+            else:
+                emp_code = str(raw_code or "").strip()
+                if emp_code.endswith('.0') and emp_code[:-2].replace('-', '').isdigit():
+                    emp_code = emp_code[:-2]
+
+            name = str(row_data[indices['name']]).strip() if indices.get('name') is not None and indices['name'] < len(row_data) and row_data[indices['name']] is not None else ""
+            dept = str(row_data[indices['department']]).strip() if indices.get('department') is not None and indices['department'] < len(row_data) and row_data[indices['department']] is not None else ""
+            location = str(row_data[indices['location']]).strip() if 'location' in indices and indices['location'] < len(row_data) and row_data[indices['location']] is not None else ""
+            branch_str = str(row_data[indices['branch']]).strip() if 'branch' in indices and indices['branch'] < len(row_data) and row_data[indices['branch']] is not None else ""
+            desig = str(row_data[indices['designation']]).strip() if 'designation' in indices and indices['designation'] < len(row_data) and row_data[indices['designation']] is not None else ""
+            org_str = str(row_data[indices['organization']]).strip() if 'organization' in indices and indices['organization'] < len(row_data) and row_data[indices['organization']] is not None else ""
+            div_str = str(row_data[indices['division']]).strip() if 'division' in indices and indices['division'] < len(row_data) and row_data[indices['division']] is not None else ""
+            cat_str = str(row_data[indices['category']]).strip() if 'category' in indices and indices['category'] < len(row_data) and row_data[indices['category']] is not None else ""
+            lvl_str = str(row_data[indices['level']]).strip() if 'level' in indices and indices['level'] < len(row_data) and row_data[indices['level']] is not None else ""
+            doj_raw = row_data[indices['date_of_joining']] if 'date_of_joining' in indices and indices['date_of_joining'] < len(row_data) else None
+
+            row_errors = []
+            if not emp_code:
+                row_errors.append("Employee Code is empty")
+            if not name:
+                row_errors.append("Employee Name is empty")
+            if not dept:
+                row_errors.append("Department is empty")
+
+            doj, doj_err = parse_excel_date_strict(doj_raw)
+            if doj_err:
+                row_errors.append(doj_err)
+
+            # Check branch / organization mismatch against selected_branch
+            explicit_branch = branch_str or org_str
+            if selected_branch and explicit_branch and not branches_match(explicit_branch, selected_branch):
+                row_errors.append(f"Branch/Organization mismatch: Excel has '{explicit_branch}' but active branch is '{selected_branch}'")
+
+            # Check duplicate entry in uploaded Excel
+            if emp_code and dept:
+                dedup_key = (emp_code.lower(), dept.lower(), location.lower())
+                if dedup_key in seen_keys:
+                    row_errors.append(f"Duplicate entry in Excel (first seen on row {seen_keys[dedup_key]})")
                 else:
-                    emp_code = str(raw_code or "").strip()
-                    if emp_code.endswith('.0') and emp_code[:-2].replace('-', '').isdigit():
-                        emp_code = emp_code[:-2]
+                    seen_keys[dedup_key] = row_num
 
-                name = str(row_data[indices['name']]).strip() if indices.get('name') is not None and indices['name'] < len(row_data) and row_data[indices['name']] is not None else ""
-                dept = str(row_data[indices['department']]).strip() if indices.get('department') is not None and indices['department'] < len(row_data) and row_data[indices['department']] is not None else ""
-                location = str(row_data[indices['location']]).strip() if 'location' in indices and indices['location'] < len(row_data) and row_data[indices['location']] is not None else ""
-                branch_str = str(row_data[indices['branch']]).strip() if 'branch' in indices and indices['branch'] < len(row_data) and row_data[indices['branch']] is not None else ""
-                desig = str(row_data[indices['designation']]).strip() if 'designation' in indices and indices['designation'] < len(row_data) and row_data[indices['designation']] is not None else "Staff"
-                org_str = str(row_data[indices['organization']]).strip() if 'organization' in indices and indices['organization'] < len(row_data) and row_data[indices['organization']] else ""
-                div_str = str(row_data[indices['division']]).strip() if 'division' in indices and indices['division'] < len(row_data) and row_data[indices['division']] else ""
-                cat_str = str(row_data[indices['category']]).strip() if 'category' in indices and indices['category'] < len(row_data) and row_data[indices['category']] else ""
-                lvl_str = str(row_data[indices['level']]).strip() if 'level' in indices and indices['level'] < len(row_data) and row_data[indices['level']] else ""
-                doj_raw = row_data[indices['date_of_joining']] if 'date_of_joining' in indices and indices['date_of_joining'] < len(row_data) else None
+            if row_errors:
+                failed_rows.append({
+                    "row": row_num,
+                    "code": emp_code or "N/A",
+                    "reason": "; ".join(row_errors)
+                })
+                continue
 
-                if not emp_code or not name:
-                    failed_rows.append({
-                        "row": row_num,
-                        "code": emp_code,
-                        "reason": "Employee Code and Name cannot be empty"
-                    })
-                    continue
+            validated_rows.append({
+                "row_num": row_num,
+                "emp_code": emp_code,
+                "name": name,
+                "dept": dept,
+                "location": location,
+                "branch_str": branch_str,
+                "desig": desig or "Staff",
+                "org_str": org_str,
+                "div_str": div_str,
+                "cat_str": cat_str,
+                "lvl_str": lvl_str,
+                "doj": doj,
+            })
 
-                # Parse Date of Joining
-                doj = parse_excel_date(doj_raw)
+        if non_empty_count == 0:
+            return Response({
+                "blocked": True,
+                "error": "Upload blocked: The uploaded Excel file contains no employee data rows.",
+                "failed_rows": []
+            }, status=status.HTTP_400_BAD_REQUEST)
 
-                # If branch is not explicitly provided, check if organization matches an existing Branch
-                if not branch_str and org_str:
-                    matched_br = Branch.objects.filter(name__iexact=org_str).first()
-                    if matched_br:
-                        branch_str = matched_br.name
+        if failed_rows:
+            return Response({
+                "blocked": True,
+                "error": f"Upload blocked: {len(failed_rows)} mismatch/validation error(s) found in the Excel file. Zero records were imported. Please fix the errors below and re-upload.",
+                "summary": {
+                    "total_processed": non_empty_count,
+                    "successfully_imported": 0,
+                    "skipped_duplicates": 0,
+                    "failed": len(failed_rows)
+                },
+                "failed_rows": failed_rows
+            }, status=status.HTTP_400_BAD_REQUEST)
 
-                # Fallback to selected_branch if branch_str is still empty
-                if not branch_str:
-                    branch_str = selected_branch
+        # =====================================================================
+        # PHASE 2: ATOMIC ALL-OR-NOTHING IMPORT
+        # =====================================================================
+        success_count = 0
+        try:
+            with transaction.atomic():
+                for item in validated_rows:
+                    emp_code = item["emp_code"]
+                    branch_str = item["branch_str"]
+                    org_str = item["org_str"]
+                    div_str = item["div_str"]
+                    lvl_str = item["lvl_str"]
 
-                # Look up or create branch object
-                branch_obj = None
-                if branch_str:
-                    branch_obj, _ = Branch.objects.get_or_create(name=branch_str)
+                    if not branch_str and org_str:
+                        matched_br = Branch.objects.filter(name__iexact=org_str).first()
+                        if matched_br:
+                            branch_str = matched_br.name
+                    if not branch_str:
+                        branch_str = selected_branch
 
-                # Auto-register unique division into DivisionRate if not exists (branch-scoped)
-                if div_str:
-                    try:
+                    branch_obj = None
+                    if branch_str:
+                        branch_obj, _ = Branch.objects.get_or_create(name=branch_str)
+
+                    if div_str:
                         if branch_obj:
                             DivisionRate.objects.get_or_create(branch=branch_obj, division_name=div_str, defaults={'rate': 0.0})
                         else:
                             DivisionRate.objects.get_or_create(branch__isnull=True, division_name=div_str, defaults={'rate': 0.0})
-                    except Exception:
-                        pass
 
-                # Auto-register unique employee level into EmployeeLevelConfig if not exists (branch-scoped)
-                if lvl_str:
-                    try:
+                    if lvl_str:
                         if branch_obj:
                             EmployeeLevelConfig.objects.get_or_create(branch=branch_obj, level_code=lvl_str, defaults={'description': f'Level {lvl_str}', 'score': 1.0})
                         else:
                             EmployeeLevelConfig.objects.get_or_create(branch__isnull=True, level_code=lvl_str, defaults={'description': f'Level {lvl_str}', 'score': 1.0})
-                    except Exception:
-                        pass
 
-                # Upsert employee (updates if exists, creates if new)
-                emp_obj, created = Employee.objects.update_or_create(
-                    employee_code=emp_code,
-                    department=dept,
-                    location=location,
-                    defaults={
-                        'name': name,
-                        'organization': org_str,
-                        'division': div_str,
-                        'category': cat_str,
-                        'level': lvl_str,
-                        'branch': branch_obj,
-                        'designation': desig or 'Staff',
-                        'date_of_joining': doj,
-                        'assignment_period': period_name_str,
-                        'incentive_period': target_period,
-                        'status': 'Active',
-                        'is_trashed': False,
-                        'trashed_at': None
-                    }
-                )
-                success_count += 1
-                
-                # Auto-create user login credentials for the employee with default password Iqraa@123
-                if not User.objects.filter(username=emp_code).exists():
-                    User.objects.create_user(username=emp_code, password='Iqraa@123', is_staff=False)
-            except IndexError:
-                failed_rows.append({
-                    "row": row_num,
-                    "code": emp_code,
-                    "reason": "Missing cell values matching header layout"
-                })
-            except Exception as ex:
-                failed_rows.append({
-                    "row": row_num,
-                    "code": emp_code,
-                    "reason": f"Database write error: {str(ex)}"
-                })
+                    emp_obj, created = Employee.objects.update_or_create(
+                        employee_code=emp_code,
+                        department=item["dept"],
+                        location=item["location"],
+                        defaults={
+                            'name': item["name"],
+                            'organization': org_str,
+                            'division': div_str,
+                            'category': item["cat_str"],
+                            'level': lvl_str,
+                            'branch': branch_obj,
+                            'designation': item["desig"],
+                            'date_of_joining': item["doj"],
+                            'assignment_period': period_name_str,
+                            'incentive_period': target_period,
+                            'status': 'Active',
+                            'is_trashed': False,
+                            'trashed_at': None
+                        }
+                    )
+                    if target_period:
+                        emp_obj.incentive_periods.add(target_period)
+
+                    if not User.objects.filter(username=emp_code).exists():
+                        User.objects.create_user(username=emp_code, password='Iqraa@123', is_staff=False)
+
+                    success_count += 1
+        except Exception as ex:
+            return Response({
+                "blocked": True,
+                "error": f"Upload blocked due to database error during import: {str(ex)}. No records were imported.",
+                "failed_rows": [{"row": 0, "code": "SYSTEM", "reason": str(ex)}]
+            }, status=status.HTTP_400_BAD_REQUEST)
 
         summary = {
-            "total_processed": len(rows),
+            "total_processed": non_empty_count,
             "successfully_imported": success_count,
-            "skipped_duplicates": skipped_count,
-            "failed": len(failed_rows)
+            "skipped_duplicates": 0,
+            "failed": 0
         }
 
         return Response({
             "summary": summary,
-            "failed_rows": failed_rows
-        }, status=status.HTTP_200_OK if len(failed_rows) == 0 else status.HTTP_207_MULTI_STATUS)
+            "failed_rows": []
+        }, status=status.HTTP_200_OK)
 
 
 
 def get_pending_appraisal_records(user, params):
-    if hasattr(user, 'department_admin'):
-        dept_admin = user.department_admin
-        if not dept_admin.departments or not dept_admin.locations or not dept_admin.branches:
-            return []
-        dept_filter = Q()
-        for d in dept_admin.departments:
-            dept_filter |= Q(department__iexact=d) | Q(department__icontains=d)
-        emp_qs = Employee.objects.filter(dept_filter, status='Active', is_trashed=False)
-        if user and user.is_authenticated:
-            emp_qs = emp_qs.exclude(employee_code=user.username)
-        loc_filter = Q()
-        for loc in dept_admin.locations:
-            loc_filter |= build_exact_location_filter(loc)
-        emp_qs = emp_qs.filter(loc_filter)
-        br_filter = Q()
-        for br in dept_admin.branches:
-            br_filter |= Q(branch__name__iexact=br)
-        emp_qs = emp_qs.filter(br_filter)
+    branch_param = (params.get('branch') or '').strip()
+    target_period_param = (params.get('assignment_period') or params.get('period') or params.get('period_id') or '').strip()
 
-        # Restrict department admin to ONLY visible staff in the active period
-        active_p = IncentivePeriod.objects.filter(is_active=True).first()
-        if active_p:
-            emp_qs = emp_qs.filter(
-                Q(incentive_period=active_p) | 
-                Q(assignment_period__iexact=active_p.name) | 
-                Q(assignment_period__iexact=active_p.months)
-            )
-    else:
-        emp_qs = Employee.objects.filter(status='Active', is_trashed=False)
-
+    emp_qs = Employee.objects.filter(status='Active', is_trashed=False)
     app_submitted = Appraisal.objects.all()
-    active_p = IncentivePeriod.objects.filter(is_active=True).first()
-    target_period = params.get('assignment_period')
-    if target_period:
-        app_submitted = app_submitted.filter(assignment_period=target_period)
-    elif hasattr(user, 'department_admin') and active_p:
-        app_submitted = app_submitted.filter(
-            Q(assignment_period__iexact=active_p.name) | 
-            Q(assignment_period__iexact=active_p.months)
-        )
-    if hasattr(user, 'department_admin'):
-        app_submitted = app_submitted.filter(dept_filter)
-        if dept_admin.locations:
-            app_submitted = app_submitted.filter(loc_filter)
-        if dept_admin.branches:
-            app_submitted = app_submitted.filter(br_filter)
+
+    if user and user.is_authenticated and not user.is_superuser and (hasattr(user, 'department_admin') or get_user_authority_departments(user)):
+        emp_qs = filter_queryset_for_dept_admin(emp_qs, user, exclude_self=True)
+        app_submitted = filter_queryset_for_dept_admin(app_submitted, user, exclude_self=True)
+
+    # Period resolution (active period by default when 'active' or for dept_admin)
+    resolved_period = None
+    if target_period_param and target_period_param.lower() != 'all':
+        if target_period_param.lower() == 'active':
+            resolved_period = get_active_period(branch_param or None)
+        elif target_period_param.isdigit():
+            resolved_period = IncentivePeriod.objects.filter(id=int(target_period_param)).first()
+        else:
+            resolved_period = IncentivePeriod.objects.filter(
+                Q(name__iexact=target_period_param) | Q(months__iexact=target_period_param)
+            ).first()
+            if not resolved_period:
+                emp_qs = emp_qs.filter(assignment_period__iexact=target_period_param)
+                app_submitted = app_submitted.filter(assignment_period__iexact=target_period_param)
+    elif not target_period_param:
+        # Default to active period so only active period staff appear in pending list
+        resolved_period = get_active_period(branch_param or None)
+
+    if resolved_period:
+        emp_qs = emp_qs.filter(build_period_employee_filter(resolved_period)).distinct()
+        app_submitted = app_submitted.filter(build_period_appraisal_filter(resolved_period))
 
     submitted_tuples = list(app_submitted.values_list('employee_code', 'department', 'location', 'branch__name'))
     
@@ -1361,7 +1669,6 @@ def get_pending_appraisal_records(user, params):
     for emp in emp_qs:
         emp_br_name = emp.branch.name if emp.branch else ''
         emp_depts = [d.strip().lower() for d in (emp.department or '').split(',') if d.strip()]
-        emp_locs = [l.strip().lower() for l in (emp.location or '').split(',') if l.strip()]
 
         is_submitted = False
         for sub_code, sub_dept, sub_loc, sub_br in submitted_tuples:
@@ -1379,15 +1686,13 @@ def get_pending_appraisal_records(user, params):
 
     emp_qs = emp_qs.filter(id__in=pending_emp_ids)
 
-    dept = params.get('department')
-    location_param = params.get('location')
-    branch_param = params.get('branch')
-    desig = params.get('designation')
-    period = params.get('assignment_period')
-    name = params.get('name')
-    code = params.get('code')
-    employee_code = params.get('employee_code')
-    search = params.get('search')
+    dept = (params.get('department') or '').strip()
+    location_param = (params.get('location') or '').strip()
+    desig = (params.get('designation') or '').strip()
+    name = (params.get('name') or '').strip()
+    code = (params.get('code') or '').strip()
+    employee_code = (params.get('employee_code') or '').strip()
+    search = (params.get('search') or '').strip()
 
     if dept:
         emp_qs = emp_qs.filter(Q(department__iexact=dept) | Q(department__icontains=dept))
@@ -1397,19 +1702,17 @@ def get_pending_appraisal_records(user, params):
         emp_qs = emp_qs.filter(branch__name__iexact=branch_param)
     if desig:
         emp_qs = emp_qs.filter(designation__iexact=desig)
-    if period:
-        emp_qs = emp_qs.filter(assignment_period=period)
     if name:
         emp_qs = emp_qs.filter(name__icontains=name)
     if employee_code:
-        emp_qs = emp_qs.filter(employee_code=employee_code)
+        emp_qs = emp_qs.filter(employee_code__iexact=employee_code)
     elif code:
         emp_qs = emp_qs.filter(employee_code__icontains=code)
     if search:
-        emp_qs = emp_qs.filter(
-            Q(employee_code__icontains=search) | 
-            Q(name__icontains=search)
-        )
+        s_q = Q(employee_code__icontains=search) | Q(name__icontains=search) | Q(designation__icontains=search)
+        if search.isdigit():
+            s_q |= Q(employee_code__iexact=search.zfill(6))
+        emp_qs = emp_qs.filter(s_q)
 
     pending_list = []
     for emp in emp_qs.order_by('employee_code'):
@@ -1454,12 +1757,12 @@ class AppraisalViewSet(viewsets.ModelViewSet):
         return super().create(request, *args, **kwargs)
 
     def get_permissions(self):
-        if self.action in ['create', 'update', 'partial_update', 'list', 'retrieve', 'approve']:
+        if self.action in ['create', 'update', 'partial_update', 'list', 'retrieve', 'approve', 'bulk_approve']:
             return [permissions.AllowAny()]
         return [IsAdminUserOrReadOnly()]
 
     def list(self, request, *args, **kwargs):
-        status_param = request.query_params.get('status', '').lower()
+        status_param = (request.query_params.get('status') or '').strip().lower()
         if status_param == 'pending':
             records = get_pending_appraisal_records(request.user, request.query_params)
             return Response(records)
@@ -1475,9 +1778,12 @@ class AppraisalViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         queryset = super().get_queryset()
         user = self.request.user
-        is_admin = user and user.is_authenticated and (user.is_staff or user.is_superuser or hasattr(user, 'department_admin'))
+        is_admin = user and user.is_authenticated and (
+            user.is_staff or user.is_superuser or hasattr(user, 'department_admin') or bool(get_user_authority_departments(user))
+        )
         
         code_param = self.request.query_params.get('employee_code')
+        branch_param = (self.request.query_params.get('branch') or '').strip()
 
         if not is_admin:
             if code_param:
@@ -1488,56 +1794,32 @@ class AppraisalViewSet(viewsets.ModelViewSet):
             else:
                 queryset = queryset.none()
         else:
-            # Check if user is a department_admin
-            if hasattr(user, 'department_admin'):
-                dept_admin = user.department_admin
-                if not dept_admin.departments or not dept_admin.locations or not dept_admin.branches:
-                    return queryset.none()
-                queryset = queryset.exclude(employee_code=user.username)
-                dept_filter = Q()
-                for d in user.department_admin.departments:
-                    dept_filter |= Q(department__iexact=d) | Q(department__icontains=d)
-                queryset = queryset.filter(dept_filter)
-                loc_filter = Q()
-                for loc in user.department_admin.locations:
-                    loc_filter |= build_exact_location_filter(loc)
-                queryset = queryset.filter(loc_filter)
-                br_filter = Q()
-                for br in user.department_admin.branches:
-                    br_filter |= Q(branch__name__iexact=br)
-                queryset = queryset.filter(br_filter)
+            # Check if user is a department_admin or authority approver (Location-only + Authority Dept access)
+            if not user.is_superuser and (hasattr(user, 'department_admin') or get_user_authority_departments(user)):
+                queryset = filter_queryset_for_dept_admin(queryset, user, exclude_self=True)
 
                 # Restrict department admin to appraisals in the active period (unless querying specific employee history / all_periods)
                 code_query = self.request.query_params.get('employee_code') or self.request.query_params.get('code')
                 all_periods_flag = str(self.request.query_params.get('all_periods') or '').lower() in ['true', '1', 'yes']
-                if not (code_query or all_periods_flag):
-                    active_p = IncentivePeriod.objects.filter(is_active=True).first()
+                period_explicit = (self.request.query_params.get('assignment_period') or '').strip()
+                if not (code_query or all_periods_flag or period_explicit):
+                    active_p = get_active_period(branch_param or None)
                     if active_p:
-                        emp_codes_in_period = Employee.objects.filter(
-                            Q(incentive_period=active_p) | 
-                            Q(assignment_period__iexact=active_p.name) | 
-                            Q(assignment_period__iexact=active_p.months)
-                        ).values_list('employee_code', flat=True)
-
-                        queryset = queryset.filter(
-                            Q(assignment_period__iexact=active_p.name) | 
-                            Q(assignment_period__iexact=active_p.months) |
-                            Q(employee_code__in=emp_codes_in_period)
-                        )
+                        queryset = queryset.filter(build_period_appraisal_filter(active_p))
 
             # Query Filters
-            dept = self.request.query_params.get('department')
-            location_param = self.request.query_params.get('location')
-            branch_param = self.request.query_params.get('branch')
-            desig = self.request.query_params.get('designation')
-            period = self.request.query_params.get('assignment_period')
-            rating = self.request.query_params.get('rating')
-            name = self.request.query_params.get('name')
-            code = self.request.query_params.get('code')
-            employee_code = self.request.query_params.get('employee_code')
-            start_date = self.request.query_params.get('start_date')
-            end_date = self.request.query_params.get('end_date')
-            search = self.request.query_params.get('search')
+            dept = (self.request.query_params.get('department') or '').strip()
+            location_param = (self.request.query_params.get('location') or '').strip()
+            desig = (self.request.query_params.get('designation') or '').strip()
+            period = (self.request.query_params.get('assignment_period') or self.request.query_params.get('period') or '').strip()
+            rating = (self.request.query_params.get('rating') or '').strip()
+            status_param = (self.request.query_params.get('status') or '').strip().lower()
+            name = (self.request.query_params.get('name') or '').strip()
+            code = (self.request.query_params.get('code') or '').strip()
+            employee_code = (self.request.query_params.get('employee_code') or '').strip()
+            start_date = (self.request.query_params.get('start_date') or '').strip()
+            end_date = (self.request.query_params.get('end_date') or '').strip()
+            search = (self.request.query_params.get('search') or '').strip()
 
             if dept:
                 queryset = queryset.filter(Q(department__iexact=dept) | Q(department__icontains=dept))
@@ -1547,10 +1829,27 @@ class AppraisalViewSet(viewsets.ModelViewSet):
                 queryset = queryset.filter(branch__name__iexact=branch_param)
             if desig:
                 queryset = queryset.filter(designation__iexact=desig)
-            if period:
-                queryset = queryset.filter(assignment_period=period)
+            if period and period.lower() != 'all':
+                if period.lower() == 'active':
+                    active_p = get_active_period(branch_param or None)
+                    if active_p:
+                        queryset = queryset.filter(build_period_appraisal_filter(active_p))
+                elif period.isdigit():
+                    p_obj = IncentivePeriod.objects.filter(id=int(period)).first()
+                    if p_obj:
+                        queryset = queryset.filter(build_period_appraisal_filter(p_obj))
+                else:
+                    p_obj = IncentivePeriod.objects.filter(Q(name__iexact=period) | Q(months__iexact=period)).first()
+                    if p_obj:
+                        queryset = queryset.filter(build_period_appraisal_filter(p_obj))
+                    else:
+                        queryset = queryset.filter(assignment_period__iexact=period)
             if rating:
                 queryset = queryset.filter(rating__icontains=rating)
+            if status_param in ('draft', 'approval_pending'):
+                queryset = queryset.filter(status='Draft')
+            elif status_param == 'approved':
+                queryset = queryset.filter(status='Approved')
             if name:
                 queryset = queryset.filter(employee_name__icontains=name)
             if employee_code:
@@ -1572,7 +1871,12 @@ class AppraisalViewSet(viewsets.ModelViewSet):
             if search:
                 clean_s = str(search).strip()
                 if clean_s:
-                    s_q = Q(employee_code__icontains=clean_s) | Q(employee_name__icontains=clean_s)
+                    s_q = (
+                        Q(employee_code__icontains=clean_s) |
+                        Q(employee_name__icontains=clean_s) |
+                        Q(department__icontains=clean_s) |
+                        Q(location__icontains=clean_s)
+                    )
                     if clean_s.isdigit():
                         s_q |= Q(employee_code__iexact=clean_s.zfill(6))
                     queryset = queryset.filter(s_q)
@@ -1594,9 +1898,53 @@ class AppraisalViewSet(viewsets.ModelViewSet):
         appraisal = self.get_object()
         if appraisal.status == 'Approved':
             return Response({"detail": "Appraisal is already approved."}, status=status.HTTP_400_BAD_REQUEST)
+        if not can_user_approve_appraisal(request.user, appraisal):
+            auth_dept = get_authority_department_for_name(appraisal.department)
+            approver_label = f"{auth_dept.authority_approver_name} ({auth_dept.authority_approver_code})" if auth_dept else "Department Authority Approver"
+            return Response({
+                "detail": f"Approval restricted: Department '{appraisal.department}' requires Authority Approval by {approver_label}."
+            }, status=status.HTTP_403_FORBIDDEN)
         appraisal.status = 'Approved'
+        appraisal.approved_by = request.user if request.user.is_authenticated else None
+        appraisal.approved_at = timezone.now()
         appraisal.save()
         return Response({"status": "Appraisal approved successfully."})
+
+    @action(detail=False, methods=['post'], url_path='bulk-approve')
+    def bulk_approve(self, request):
+        appraisal_ids = request.data.get('appraisal_ids', [])
+        if not appraisal_ids or not isinstance(appraisal_ids, list):
+            return Response({"error": "Please select at least one Draft appraisal to approve."}, status=status.HTTP_400_BAD_REQUEST)
+
+        qs = self.get_queryset().filter(id__in=appraisal_ids, status='Draft')
+        approved_count = 0
+        skipped_unauthorized = []
+        now = timezone.now()
+
+        for appraisal in qs:
+            if not can_user_approve_appraisal(request.user, appraisal):
+                skipped_unauthorized.append(f"{appraisal.employee_code} ({appraisal.department})")
+                continue
+            appraisal.status = 'Approved'
+            appraisal.approved_by = request.user if request.user.is_authenticated else None
+            appraisal.approved_at = now
+            appraisal.save()
+            approved_count += 1
+
+        if approved_count == 0 and skipped_unauthorized:
+            return Response({
+                "error": f"Approval restricted: Selected appraisal(s) require Department Authority Approval.",
+                "skipped": skipped_unauthorized
+            }, status=status.HTTP_403_FORBIDDEN)
+
+        msg = f"Successfully approved {approved_count} appraisal(s)."
+        if skipped_unauthorized:
+            msg += f" {len(skipped_unauthorized)} skipped (require Department Authority Approval)."
+        return Response({
+            "message": msg,
+            "approved_count": approved_count,
+            "skipped": skipped_unauthorized
+        }, status=status.HTTP_200_OK)
 
 
 class ExcelExportView(APIView):
@@ -1699,62 +2047,43 @@ class DashboardStatsView(APIView):
 
     def get(self, request):
         user = request.user
-        branch_param = request.query_params.get('branch')
+        branch_param = (request.query_params.get('branch') or '').strip()
+        period_id_param = (request.query_params.get('period_id') or '').strip()
         
-        # Scope strictly by active incentive period
-        active_period = IncentivePeriod.objects.filter(is_active=True).first()
+        # Scope strictly by selected or branch-aware active incentive period
+        if period_id_param and period_id_param.isdigit():
+            active_period = IncentivePeriod.objects.filter(id=int(period_id_param)).first()
+        else:
+            active_period = get_active_period(branch_param or None)
 
         employees = Employee.objects.filter(is_trashed=False)
         appraisals = Appraisal.objects.all()
 
         if active_period:
-            employees = employees.filter(
-                Q(incentive_period=active_period) |
-                Q(assignment_period__iexact=active_period.name) |
-                Q(assignment_period__iexact=active_period.months)
-            )
-            appraisals = appraisals.filter(
-                Q(assignment_period__iexact=active_period.name) |
-                Q(assignment_period__iexact=active_period.months)
-            )
+            employees = employees.filter(build_period_employee_filter(active_period)).distinct()
+            appraisals = appraisals.filter(build_period_appraisal_filter(active_period))
 
         # Exclude trashed staff from appraisals
         trashed_codes = list(Employee.objects.filter(is_trashed=True).values_list('employee_code', flat=True))
         if trashed_codes:
             appraisals = appraisals.exclude(employee_code__in=trashed_codes)
 
-        # Department admin access restrictions
+        # Department admin / Authority Approver access restrictions (Location-only + Authority Dept)
         dept_admin_info = None
-        if hasattr(user, 'department_admin'):
-            dept_admin = user.department_admin
+        auth_depts = get_user_authority_departments(user)
+        if not user.is_superuser and (hasattr(user, 'department_admin') or auth_depts):
+            employees = filter_queryset_for_dept_admin(employees, user, exclude_self=True)
+            appraisals = filter_queryset_for_dept_admin(appraisals, user, exclude_self=True)
 
-            if not dept_admin.departments or not dept_admin.locations or not dept_admin.branches:
-                employees = employees.none()
-                appraisals = appraisals.none()
-            else:
-                dept_filter = Q()
-                for d in dept_admin.departments:
-                    dept_filter |= Q(department__iexact=d) | Q(department__icontains=d)
-                employees = employees.filter(dept_filter).exclude(employee_code=user.username)
-                appraisals = appraisals.filter(dept_filter).exclude(employee_code=user.username)
-                loc_filter = Q()
-                for loc in dept_admin.locations:
-                    loc_filter |= build_exact_location_filter(loc)
-                employees = employees.filter(loc_filter)
-                appraisals = appraisals.filter(loc_filter)
-                br_filter = Q()
-                for br in dept_admin.branches:
-                    br_filter |= Q(branch__name__iexact=br)
-                employees = employees.filter(br_filter)
-                appraisals = appraisals.filter(br_filter)
-
+            da = user.department_admin if hasattr(user, 'department_admin') else None
             dept_admin_info = {
                 'username': user.username,
-                'departments': dept_admin.departments,
-                'locations': dept_admin.locations,
-                'branches': dept_admin.branches,
-                'email': dept_admin.effective_email,
-                'whatsapp_number': dept_admin.whatsapp_number,
+                'departments': (da.departments if da else []) or auth_depts,
+                'locations': da.locations if da else [],
+                'branches': da.branches if da else [],
+                'authority_departments': auth_depts,
+                'email': da.effective_email if da else (user.email or ''),
+                'whatsapp_number': da.whatsapp_number if da else '',
             }
 
         if branch_param:
@@ -1763,6 +2092,8 @@ class DashboardStatsView(APIView):
 
         total_employees = employees.count()
         total_appraisals = appraisals.count()
+        approval_pending_count = appraisals.filter(status='Draft').count()
+        approved_count = appraisals.filter(status='Approved').count()
         completion_rate = round((total_appraisals / total_employees * 100), 1) if total_employees > 0 else 0
         
         # Pending appraisals = Active Employees in this active subset who have not submitted any appraisal
@@ -1810,9 +2141,13 @@ class DashboardStatsView(APIView):
                 'rating': app.rating,
                 'submitted_date': app.submitted_date.strftime('%d %b %Y, %I:%M %p') if app.submitted_date else '',
                 'status': app.status,
+                'can_approve': can_user_approve_appraisal(user, app),
             }
             for app in appraisals.select_related('branch').order_by('-submitted_date', '-id')
         ]
+
+        approval_pending_list = [item for item in submitted_list if item['status'] == 'Draft']
+        approved_list = [item for item in submitted_list if item['status'] == 'Approved']
 
         # Score tiers on 3.0 scale (replacing obsolete letter grade system)
         tier1_count = appraisals.filter(final_score__gte=2.70).count()
@@ -1895,14 +2230,19 @@ class DashboardStatsView(APIView):
             'total_employees': total_employees,
             'total_appraisals': total_appraisals,
             'pending_appraisals': pending_appraisals,
+            'approval_pending_count': approval_pending_count,
+            'approved_count': approved_count,
             'completion_rate': completion_rate,
             'ratings': rating_counts,
             'score_distribution': score_distribution,
             'department_stats': department_stats,
             'pending_list': pending_list,
+            'approval_pending_list': approval_pending_list,
+            'approved_list': approved_list,
             'submitted_list': submitted_list,
             'dept_admin_info': dept_admin_info,
-            'active_period': active_period.name if active_period else None
+            'active_period': active_period.name if active_period else None,
+            'active_period_id': active_period.id if active_period else None,
         }, status=status.HTTP_200_OK)
 
 
@@ -2494,11 +2834,15 @@ class DepartmentLocationMetaView(APIView):
     def get(self, request):
         user = request.user
 
-        # Fetch distinct non-empty departments
+        # Fetch distinct non-empty departments (combining Department Master, Employee, TrainingEmployee, DutyLocation)
+        master_depts = Department.objects.filter(is_active=True).values_list('name', flat=True).distinct()
         emp_depts = Employee.objects.exclude(department='').values_list('department', flat=True).distinct()
         trn_depts = TrainingEmployee.objects.exclude(department='').values_list('department', flat=True).distinct()
         loc_depts = DutyLocation.objects.exclude(department='').values_list('department', flat=True).distinct()
         dept_set = set()
+        for d in master_depts:
+            if d and d.strip():
+                dept_set.add(d.strip())
         for d in emp_depts:
             if d:
                 for sub in d.split(','):
@@ -2589,19 +2933,79 @@ class DepartmentLocationMetaView(APIView):
         allowed_departments = all_departments
         allowed_locations = all_locations
 
-        # Department admin restrictions
-        if user and user.is_authenticated and not user.is_superuser and hasattr(user, 'department_admin'):
-            da = user.department_admin
-            if da.departments:
-                allowed_departments = [d for d in all_departments if any(ad.lower() == d.lower() for ad in da.departments)]
-                if da.locations:
-                    allowed_locations = da.locations
-                else:
-                    loc_pool = set()
-                    for d in allowed_departments:
+        # Department admin / Authority Approver restrictions (Location-only tagging supported!)
+        if user and user.is_authenticated and not user.is_superuser and (hasattr(user, 'department_admin') or get_user_authority_departments(user)):
+            auth_depts = get_user_authority_departments(user)
+            da = user.department_admin if hasattr(user, 'department_admin') else None
+            loc_pool = set()
+            dept_pool = set()
+
+            if da and da.locations:
+                loc_pool.update([l.strip() for l in da.locations if l and l.strip()])
+                # Derive departments present in those locations as well
+                loc_q = Q()
+                for loc in da.locations:
+                    loc_q |= build_exact_location_filter(loc)
+                for d_val in Employee.objects.filter(loc_q, is_trashed=False).exclude(department='').values_list('department', flat=True).distinct():
+                    for sub in d_val.split(','):
+                        if sub.strip():
+                            dept_pool.add(sub.strip())
+            if da and da.departments:
+                for ad in da.departments:
+                    for d in all_departments:
+                        if ad.strip().lower() == d.lower():
+                            dept_pool.add(d)
+                if not (da.locations):
+                    for d in dept_pool:
                         loc_pool.update(dept_locations_map.get(d, []))
-                    if loc_pool:
-                        allowed_locations = sorted(list(loc_pool))
+            if auth_depts:
+                for ad in auth_depts:
+                    dept_pool.add(ad)
+                    loc_pool.update(dept_locations_map.get(ad, []))
+
+            allowed_departments = sorted(list(dept_pool)) if dept_pool else []
+            allowed_locations = sorted(list(loc_pool)) if loc_pool else []
+
+        # Distinct divisions, categories, levels, designations for manual registration dropdowns (Req 12)
+        branch_param = (request.query_params.get('branch') or '').strip()
+        div_set = set()
+        div_rate_qs = DivisionRate.objects.all()
+        lvl_cfg_qs = EmployeeLevelConfig.objects.all()
+        emp_meta_qs = Employee.objects.filter(is_trashed=False)
+        if branch_param:
+            div_rate_qs = div_rate_qs.filter(branch__name__iexact=branch_param)
+            lvl_cfg_qs = lvl_cfg_qs.filter(branch__name__iexact=branch_param)
+
+        for d in div_rate_qs.values_list('division_name', flat=True).distinct():
+            if d and d.strip():
+                div_set.add(d.strip())
+        for d in emp_meta_qs.exclude(division='').values_list('division', flat=True).distinct():
+            if d and d.strip():
+                div_set.add(d.strip())
+        all_divisions = sorted(list(div_set))
+
+        cat_set = set()
+        for c in emp_meta_qs.exclude(category='').values_list('category', flat=True).distinct():
+            if c and c.strip():
+                cat_set.add(c.strip())
+        if not cat_set:
+            cat_set.update(['PERMANENT', 'CONTRACT', 'TEMPORARY', 'PROBATION', 'TRAINEE'])
+        all_categories = sorted(list(cat_set))
+
+        lvl_set = set()
+        for l in lvl_cfg_qs.values_list('level_code', flat=True).distinct():
+            if l and l.strip():
+                lvl_set.add(l.strip())
+        for l in emp_meta_qs.exclude(level='').values_list('level', flat=True).distinct():
+            if l and l.strip():
+                lvl_set.add(l.strip())
+        all_levels = sorted(list(lvl_set))
+
+        desig_set = set()
+        for dg in emp_meta_qs.exclude(designation='').values_list('designation', flat=True).distinct():
+            if dg and dg.strip():
+                desig_set.add(dg.strip())
+        all_designations = sorted(list(desig_set))
 
         return Response({
             'departments': allowed_departments,
@@ -2609,7 +3013,11 @@ class DepartmentLocationMetaView(APIView):
             'locations': allowed_locations,
             'all_locations': all_locations,
             'department_locations': dept_locations_map,
-            'organizations': all_organizations
+            'organizations': all_organizations,
+            'divisions': all_divisions,
+            'categories': all_categories,
+            'levels': all_levels,
+            'designations': all_designations,
         }, status=status.HTTP_200_OK)
 
 
@@ -3114,8 +3522,24 @@ def compute_employee_incentive(emp, period, div_rates_map, level_scores_map, exp
     division_rate = div_rates_map.get(emp_div_clean, 0.0)
 
     # Total Score & Final Amount: (Level 1 + Level 2 + Level 3) * Division Rate
+    # Rounded using standard half-up rounding (>= .5 rounds up, < .5 rounds down)
     total_unit_score = round(float(level_1_score) + float(level_2_score) + float(level_3_score), 2)
-    final_incentive_amount = round(total_unit_score * float(division_rate), 2)
+    raw_incentive_amount = total_unit_score * float(division_rate)
+    final_incentive_amount = round_incentive_amount(raw_incentive_amount)
+
+    # Minimum Incentive Eligibility Mark check (Req 10)
+    min_elig_marks = float(getattr(period, 'min_eligibility_marks', 0.0) or 0.0) if period else 0.0
+    if min_elig_marks > 0:
+        is_eligible = bool(appraisal is not None and appraisal_marks >= min_elig_marks)
+        if not appraisal:
+            eligibility_status = 'Not Assessed'
+        elif is_eligible:
+            eligibility_status = 'Eligible'
+        else:
+            eligibility_status = 'Below Min Mark'
+    else:
+        is_eligible = True
+        eligibility_status = 'Eligible'
 
     is_processed = existing_record and existing_record.status in ['Processed', 'Approved']
     rec_status = existing_record.status if existing_record else 'Draft'
@@ -3156,10 +3580,15 @@ def compute_employee_incentive(emp, period, div_rates_map, level_scores_map, exp
         'level_3_score': level_3_score,
         'level3_score': level_3_score,
         'appraisal_status': appraisal.status if appraisal else 'No Appraisal',
-        # Summary & Payout
+        # Eligibility (Req 10)
+        'is_eligible': is_eligible,
+        'eligibility_status': eligibility_status,
+        'min_eligibility_marks': min_elig_marks,
+        # Summary & Payout (Req 16 rounded integer)
         'total_unit_score': total_unit_score,
         'total_units': total_unit_score,
         'division_rate': division_rate,
+        'raw_incentive_amount': round(raw_incentive_amount, 2),
         'final_incentive_amount': final_incentive_amount,
         'final_amount': final_incentive_amount,
         'status': rec_status,
@@ -3174,32 +3603,27 @@ class IncentiveCalculationView(APIView):
 
     def get(self, request):
         user = request.user
-        period_id = request.query_params.get('period_id')
-        division_param = request.query_params.get('division')
-        dept_param = request.query_params.get('department')
-        loc_param = request.query_params.get('location')
-        branch_param = request.query_params.get('branch')
-        status_param = request.query_params.get('status')
-        search_query = request.query_params.get('search')
+        period_id = (request.query_params.get('period_id') or '').strip()
+        division_param = (request.query_params.get('division') or '').strip()
+        dept_param = (request.query_params.get('department') or '').strip()
+        loc_param = (request.query_params.get('location') or '').strip()
+        branch_param = (request.query_params.get('branch') or '').strip()
+        status_param = (request.query_params.get('status') or '').strip()
+        eligibility_param = (request.query_params.get('eligibility') or 'eligible').strip().lower()  # 'eligible' (default) | 'ineligible' | 'all'
+        search_query = (request.query_params.get('search') or '').strip()
 
         # Select branch
         branch_obj = None
         if branch_param:
-            branch_obj = Branch.objects.filter(Q(name__iexact=branch_param) | Q(id=branch_param if str(branch_param).isdigit() else -1)).first()
+            branch_obj = Branch.objects.filter(Q(name__iexact=branch_param) | Q(id=int(branch_param) if branch_param.isdigit() else -1)).first()
 
         # Select period
-        if user and user.is_authenticated and not user.is_superuser and hasattr(user, 'department_admin'):
-            active_p_qs = IncentivePeriod.objects.filter(is_active=True)
-            if branch_obj:
-                active_p_qs = active_p_qs.filter(branch=branch_obj)
-            period = active_p_qs.first() or IncentivePeriod.objects.filter(is_active=True).first() or IncentivePeriod.objects.first()
-        elif period_id:
-            period = IncentivePeriod.objects.filter(id=period_id).first()
+        if user and user.is_authenticated and not user.is_superuser and (hasattr(user, 'department_admin') or get_user_authority_departments(user)):
+            period = get_active_period(branch_obj or branch_param or None) or IncentivePeriod.objects.first()
+        elif period_id and period_id.isdigit():
+            period = IncentivePeriod.objects.filter(id=int(period_id)).first()
         else:
-            active_p_qs = IncentivePeriod.objects.filter(is_active=True)
-            if branch_obj:
-                active_p_qs = active_p_qs.filter(branch=branch_obj)
-            period = active_p_qs.first() or IncentivePeriod.objects.filter(is_active=True).first() or IncentivePeriod.objects.first()
+            period = get_active_period(branch_obj or branch_param or None) or IncentivePeriod.objects.first()
 
         if not period:
             return Response({"error": "No incentive period defined. Please create an incentive period first."}, status=status.HTTP_404_NOT_FOUND)
@@ -3221,67 +3645,68 @@ class IncentiveCalculationView(APIView):
 
         # Employees query - strictly isolated to the active or selected period, excluding trashed
         emp_qs = Employee.objects.filter(status='Active', is_trashed=False).filter(
-            Q(incentive_period=period) | 
-            Q(incentive_records__period=period) | 
-            Q(assignment_period__iexact=period.name) | 
-            Q(assignment_period__iexact=period.months)
+            build_period_employee_filter(period) | Q(incentive_records__period=period)
         ).distinct()
 
-        # Department admin restrictions
-        if user and user.is_authenticated and not user.is_superuser and hasattr(user, 'department_admin'):
-            dept_admin = user.department_admin
-            if dept_admin.departments:
-                dept_filter = Q()
-                for d in dept_admin.departments:
-                    dept_filter |= Q(department__iexact=d) | Q(department__icontains=d)
-                emp_qs = emp_qs.filter(dept_filter)
-            if dept_admin.locations:
-                loc_filter = Q()
-                for loc in dept_admin.locations:
-                    loc_filter |= build_exact_location_filter(loc)
-                emp_qs = emp_qs.filter(loc_filter)
-            if dept_admin.branches:
-                br_filter = Q()
-                for br in dept_admin.branches:
-                    br_filter |= Q(branch__name__iexact=br)
-                emp_qs = emp_qs.filter(br_filter)
+        # Department admin / Authority Approver restrictions (Location-only + Authority Dept)
+        if user and user.is_authenticated and not user.is_superuser and (hasattr(user, 'department_admin') or get_user_authority_departments(user)):
+            emp_qs = filter_queryset_for_dept_admin(emp_qs, user, exclude_self=True)
 
         # Filters
         if division_param:
             emp_qs = emp_qs.filter(division__iexact=division_param)
         if dept_param:
-            emp_qs = emp_qs.filter(department__iexact=dept_param)
+            emp_qs = emp_qs.filter(Q(department__iexact=dept_param) | Q(department__icontains=dept_param))
         if loc_param:
             emp_qs = emp_qs.filter(build_exact_location_filter(loc_param))
         if branch_param:
             emp_qs = emp_qs.filter(branch__name__iexact=branch_param)
         if search_query:
-            emp_qs = emp_qs.filter(Q(employee_code__icontains=search_query) | Q(name__icontains=search_query))
+            s_q = Q(employee_code__icontains=search_query) | Q(name__icontains=search_query) | Q(department__icontains=search_query)
+            if search_query.isdigit():
+                s_q |= Q(employee_code__iexact=search_query.zfill(6))
+            emp_qs = emp_qs.filter(s_q)
 
-        # Fetch appraisals matching this period or fallback to latest
+        # Fetch appraisals matching this period first; only fall back to legacy generic period names
         appraisals_map = {}
-        for app in Appraisal.objects.filter(Q(assignment_period__iexact=period.name) | Q(assignment_period__iexact=period.months)).order_by('-submitted_date'):
+        for app in Appraisal.objects.filter(build_period_appraisal_filter(period)).order_by('-submitted_date'):
             if app.employee_code not in appraisals_map:
                 appraisals_map[app.employee_code] = app
-        for app in Appraisal.objects.order_by('-submitted_date'):
+        for app in Appraisal.objects.filter(assignment_period__in=['Annual', 'Monthly', 'Quarterly', 'Semi-Annual', '']).order_by('-submitted_date'):
             if app.employee_code not in appraisals_map:
                 appraisals_map[app.employee_code] = app
 
         # Fetch existing records for this period
         records_map = {r.employee_id: r for r in IncentiveRecord.objects.filter(period=period)}
 
+        all_computed = []
         results = []
+        eligible_count = 0
+        ineligible_count = 0
+
         for emp in emp_qs.order_by('employee_code'):
             appraisal = appraisals_map.get(emp.employee_code)
             record = records_map.get(emp.id)
             item = compute_employee_incentive(emp, period, div_rates_map, level_scores_map, exp_brackets, appraisal, record)
             
             # Status filter
-            if status_param:
+            if status_param and status_param.lower() != 'all':
                 if status_param.lower() == 'processed' and not item['is_processed']:
                     continue
                 elif status_param.lower() == 'draft' and item['is_processed']:
                     continue
+
+            all_computed.append(item)
+            if item['is_eligible']:
+                eligible_count += 1
+            else:
+                ineligible_count += 1
+
+            # Eligibility filter (Req 10: by default, below-min-mark staff do NOT appear in final incentive report)
+            if eligibility_param == 'eligible' and not item['is_eligible']:
+                continue
+            elif eligibility_param in ('ineligible', 'below_min', 'not_eligible') and item['is_eligible']:
+                continue
 
             results.append(item)
 
@@ -3292,7 +3717,11 @@ class IncentiveCalculationView(APIView):
             'period': IncentivePeriodSerializer(period).data,
             'summary': {
                 'total_employees': len(results),
-                'total_incentive_amount': round(total_amount, 2),
+                'total_all_staff': len(all_computed),
+                'eligible_count': eligible_count,
+                'ineligible_count': ineligible_count,
+                'min_eligibility_marks': float(period.min_eligibility_marks or 0.0),
+                'total_incentive_amount': round_incentive_amount(total_amount),
                 'processed_count': processed_count,
                 'draft_count': len(results) - processed_count
             },
@@ -3318,20 +3747,12 @@ class IncentiveProcessActionView(APIView):
             return Response({"error": "Incentive period not found."}, status=status.HTTP_404_NOT_FOUND)
 
         if select_all:
-            emp_qs = Employee.objects.filter(status='Active').filter(
-                Q(incentive_period=period) | 
-                Q(incentive_records__period=period) | 
-                Q(assignment_period__iexact=period.name) | 
-                Q(assignment_period__iexact=period.months)
+            emp_qs = Employee.objects.filter(status='Active', is_trashed=False).filter(
+                build_period_employee_filter(period) | Q(incentive_records__period=period)
             ).distinct()
             # Restrict if department admin
-            if user and not user.is_superuser and hasattr(user, 'department_admin'):
-                dept_admin = user.department_admin
-                if dept_admin.departments:
-                    dept_filter = Q()
-                    for d in dept_admin.departments:
-                        dept_filter |= Q(department__iexact=d) | Q(department__icontains=d)
-                    emp_qs = emp_qs.filter(dept_filter)
+            if user and not user.is_superuser and (hasattr(user, 'department_admin') or get_user_authority_departments(user)):
+                emp_qs = filter_queryset_for_dept_admin(emp_qs, user, exclude_self=True)
         else:
             if not employee_ids:
                 return Response({"error": "Please provide employee IDs to process."}, status=status.HTTP_400_BAD_REQUEST)
@@ -3365,17 +3786,21 @@ class IncentiveProcessActionView(APIView):
             return branch_configs_cache[bid]
 
         appraisals_map = {}
-        for app in Appraisal.objects.order_by('-submitted_date'):
+        for app in Appraisal.objects.filter(build_period_appraisal_filter(period)).order_by('-submitted_date'):
+            if app.employee_code not in appraisals_map:
+                appraisals_map[app.employee_code] = app
+        for app in Appraisal.objects.filter(assignment_period__in=['Annual', 'Monthly', 'Quarterly', 'Semi-Annual', '']).order_by('-submitted_date'):
             if app.employee_code not in appraisals_map:
                 appraisals_map[app.employee_code] = app
 
         count = 0
         for emp in emp_qs:
             appraisal = appraisals_map.get(emp.employee_code)
-            rec, _ = IncentiveRecord.objects.get_or_create(period=period, employee=emp)
-            
             emp_div_map, emp_lvl_map, emp_exp_brackets = get_branch_configs_for_emp(emp.branch)
-            computed = compute_employee_incentive(emp, period, emp_div_map, emp_lvl_map, emp_exp_brackets, appraisal, rec)
+            computed = compute_employee_incentive(emp, period, emp_div_map, emp_lvl_map, emp_exp_brackets, appraisal, None)
+            if select_all and action_type == 'process' and not computed['is_eligible']:
+                continue
+            rec, _ = IncentiveRecord.objects.get_or_create(period=period, employee=emp)
 
             rec.employee_code = emp.employee_code
             rec.employee_name = emp.name
@@ -3421,23 +3846,23 @@ class IncentiveExcelExportView(APIView):
 
     def get(self, request):
         user = request.user
-        period_id = request.query_params.get('period_id')
-        division_param = request.query_params.get('division')
-        dept_param = request.query_params.get('department')
-        status_param = request.query_params.get('status')
+        period_id = (request.query_params.get('period_id') or '').strip()
+        division_param = (request.query_params.get('division') or '').strip()
+        dept_param = (request.query_params.get('department') or '').strip()
+        loc_param = (request.query_params.get('location') or '').strip()
+        status_param = (request.query_params.get('status') or '').strip()
+        eligibility_param = (request.query_params.get('eligibility') or 'eligible').strip().lower()
+        search_query = (request.query_params.get('search') or '').strip()
 
-        branch_param = request.query_params.get('branch')
+        branch_param = (request.query_params.get('branch') or '').strip()
         branch_obj = None
         if branch_param:
-            branch_obj = Branch.objects.filter(Q(name__iexact=branch_param) | Q(id=branch_param if str(branch_param).isdigit() else -1)).first()
+            branch_obj = Branch.objects.filter(Q(name__iexact=branch_param) | Q(id=int(branch_param) if branch_param.isdigit() else -1)).first()
 
-        if period_id:
-            period = IncentivePeriod.objects.filter(id=period_id).first()
+        if period_id and period_id.isdigit():
+            period = IncentivePeriod.objects.filter(id=int(period_id)).first()
         else:
-            active_p_qs = IncentivePeriod.objects.filter(is_active=True)
-            if branch_obj:
-                active_p_qs = active_p_qs.filter(branch=branch_obj)
-            period = active_p_qs.first() or IncentivePeriod.objects.filter(is_active=True).first() or IncentivePeriod.objects.first()
+            period = get_active_period(branch_obj or branch_param or None) or IncentivePeriod.objects.first()
 
         if not period:
             return Response({"error": "No incentive period found."}, status=status.HTTP_404_NOT_FOUND)
@@ -3457,31 +3882,30 @@ class IncentiveExcelExportView(APIView):
         exp_brackets = list(exp_qs.order_by('min_months'))
 
         emp_qs = Employee.objects.filter(status='Active', is_trashed=False).filter(
-            Q(incentive_period=period) | 
-            Q(incentive_records__period=period) | 
-            Q(assignment_period__iexact=period.name) | 
-            Q(assignment_period__iexact=period.months)
+            build_period_employee_filter(period) | Q(incentive_records__period=period)
         ).distinct()
         if branch_obj:
             emp_qs = emp_qs.filter(branch=branch_obj)
-        if user and not user.is_superuser and hasattr(user, 'department_admin'):
-            dept_admin = user.department_admin
-            if dept_admin.departments:
-                dept_filter = Q()
-                for d in dept_admin.departments:
-                    dept_filter |= Q(department__iexact=d) | Q(department__icontains=d)
-                emp_qs = emp_qs.filter(dept_filter)
+        if user and not user.is_superuser and (hasattr(user, 'department_admin') or get_user_authority_departments(user)):
+            emp_qs = filter_queryset_for_dept_admin(emp_qs, user, exclude_self=True)
 
         if division_param:
             emp_qs = emp_qs.filter(division__iexact=division_param)
         if dept_param:
-            emp_qs = emp_qs.filter(department__iexact=dept_param)
+            emp_qs = emp_qs.filter(Q(department__iexact=dept_param) | Q(department__icontains=dept_param))
+        if loc_param:
+            emp_qs = emp_qs.filter(build_exact_location_filter(loc_param))
+        if search_query:
+            s_q = Q(employee_code__icontains=search_query) | Q(name__icontains=search_query) | Q(department__icontains=search_query)
+            if search_query.isdigit():
+                s_q |= Q(employee_code__iexact=search_query.zfill(6))
+            emp_qs = emp_qs.filter(s_q)
 
         appraisals_map = {}
-        for app in Appraisal.objects.filter(Q(assignment_period__iexact=period.name) | Q(assignment_period__iexact=period.months)).order_by('-submitted_date'):
+        for app in Appraisal.objects.filter(build_period_appraisal_filter(period)).order_by('-submitted_date'):
             if app.employee_code not in appraisals_map:
                 appraisals_map[app.employee_code] = app
-        for app in Appraisal.objects.order_by('-submitted_date'):
+        for app in Appraisal.objects.filter(assignment_period__in=['Annual', 'Monthly', 'Quarterly', 'Semi-Annual', '']).order_by('-submitted_date'):
             if app.employee_code not in appraisals_map:
                 appraisals_map[app.employee_code] = app
 
@@ -3497,7 +3921,7 @@ class IncentiveExcelExportView(APIView):
             "Staff Level (Level 1)", "Level 1 Score", "Level 2 Score (Exp)",
             "Assessment Marks (out of 100)", "Level 3 Score (Assessment)",
             "Total Score Units", "Division Rate (INR)", "Final Incentive Amount (INR)",
-            "Status", "Processed Date", "Processed By"
+            "Eligibility", "Status", "Processed Date", "Processed By"
         ]
 
         for col_num, header in enumerate(headers, 1):
@@ -3508,18 +3932,23 @@ class IncentiveExcelExportView(APIView):
             cell.alignment = openpyxl.styles.Alignment(horizontal="center")
 
         row_num = 2
-        total_payout = 0.0
+        total_payout = 0
 
         for emp in emp_qs.order_by('employee_code'):
             appraisal = appraisals_map.get(emp.employee_code)
             record = records_map.get(emp.id)
             c = compute_employee_incentive(emp, period, div_rates_map, level_scores_map, exp_brackets, appraisal, record)
 
-            if status_param:
+            if status_param and status_param.lower() != 'all':
                 if status_param.lower() == 'processed' and not c['is_processed']:
                     continue
                 elif status_param.lower() == 'draft' and c['is_processed']:
                     continue
+
+            if eligibility_param == 'eligible' and not c['is_eligible']:
+                continue
+            elif eligibility_param in ('ineligible', 'below_min', 'not_eligible') and c['is_eligible']:
+                continue
 
             ws.cell(row=row_num, column=1, value=c['employee_code'])
             ws.cell(row=row_num, column=2, value=c['employee_name'])
@@ -3537,16 +3966,17 @@ class IncentiveExcelExportView(APIView):
             ws.cell(row=row_num, column=14, value=c['total_unit_score'])
             ws.cell(row=row_num, column=15, value=c['division_rate'])
             ws.cell(row=row_num, column=16, value=c['final_incentive_amount'])
-            ws.cell(row=row_num, column=17, value=c['status'])
-            ws.cell(row=row_num, column=18, value=c['processed_at'])
-            ws.cell(row=row_num, column=19, value=c['processed_by'])
+            ws.cell(row=row_num, column=17, value=c['eligibility_status'])
+            ws.cell(row=row_num, column=18, value=c['status'])
+            ws.cell(row=row_num, column=19, value=c['processed_at'])
+            ws.cell(row=row_num, column=20, value=c['processed_by'])
 
             total_payout += c['final_incentive_amount']
             row_num += 1
 
         # Summary Row
         ws.cell(row=row_num, column=15, value="TOTAL PAYOUT:").font = openpyxl.styles.Font(bold=True)
-        tot_cell = ws.cell(row=row_num, column=16, value=total_payout)
+        tot_cell = ws.cell(row=row_num, column=16, value=round_incentive_amount(total_payout))
         tot_cell.font = openpyxl.styles.Font(bold=True, color="166534")
 
         for col in ws.columns:
@@ -3677,6 +4107,91 @@ class DutyLocationViewSet(viewsets.ModelViewSet):
             'name': location.name,
             'is_active': location.is_active,
             'message': f"Location '{location.name}' is now {'active' if location.is_active else 'inactive'}."
+        }, status=status.HTTP_200_OK)
+
+
+class DepartmentViewSet(viewsets.ModelViewSet):
+    """
+    CRUD API for Hospital Departments with optional Authority Approval employee tagging (Req 13).
+    """
+    queryset = Department.objects.all().select_related('branch', 'authority_approver_user').order_by('name')
+    serializer_class = DepartmentSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def check_permissions(self, request):
+        super().check_permissions(request)
+        user = request.user
+        if user and user.is_authenticated and hasattr(user, 'department_admin') and not user.is_superuser:
+            if request.method not in permissions.SAFE_METHODS:
+                self.permission_denied(
+                    request,
+                    message="Department Administrators cannot modify Department Master."
+                )
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        search = (self.request.query_params.get('search') or '').strip()
+        if search:
+            queryset = queryset.filter(
+                Q(name__icontains=search) |
+                Q(code__icontains=search) |
+                Q(authority_approver_code__icontains=search) |
+                Q(authority_approver_name__icontains=search)
+            )
+        branch_id = (self.request.query_params.get('branch') or '').strip()
+        if branch_id:
+            if branch_id.isdigit():
+                queryset = queryset.filter(branch_id=int(branch_id))
+            else:
+                queryset = queryset.filter(branch__name__iexact=branch_id)
+        has_auth = (self.request.query_params.get('has_authority_approval') or '').strip().lower()
+        if has_auth in ('true', '1'):
+            queryset = queryset.filter(has_authority_approval=True)
+        elif has_auth in ('false', '0'):
+            queryset = queryset.filter(has_authority_approval=False)
+        is_active = (self.request.query_params.get('is_active') or '').strip().lower()
+        if is_active in ('true', '1'):
+            queryset = queryset.filter(is_active=True)
+        elif is_active in ('false', '0'):
+            queryset = queryset.filter(is_active=False)
+        return queryset
+
+    @action(detail=False, methods=['post'])
+    def sync_from_employees(self, request):
+        emp_depts = Employee.objects.filter(is_trashed=False).exclude(department='').values_list('department', 'branch_id').distinct()
+        loc_depts = DutyLocation.objects.exclude(department='').values_list('department', 'branch_id').distinct()
+        existing_lower = {d.strip().lower() for d in Department.objects.values_list('name', flat=True) if d}
+
+        created_count = 0
+        created_names = []
+        for raw_d, br_id in list(emp_depts) + list(loc_depts):
+            if not raw_d:
+                continue
+            for sub in raw_d.split(','):
+                d_name = sub.strip()
+                if d_name and d_name.lower() not in existing_lower:
+                    Department.objects.create(name=d_name, branch_id=br_id, is_active=True)
+                    existing_lower.add(d_name.lower())
+                    created_names.append(d_name)
+                    created_count += 1
+
+        return Response({
+            'message': f"Synced departments. {created_count} new department(s) added.",
+            'created_count': created_count,
+            'created_departments': created_names,
+            'total_departments': Department.objects.count()
+        }, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'])
+    def toggle_status(self, request, pk=None):
+        dept = self.get_object()
+        dept.is_active = not dept.is_active
+        dept.save()
+        return Response({
+            'id': dept.id,
+            'name': dept.name,
+            'is_active': dept.is_active,
+            'message': f"Department '{dept.name}' is now {'active' if dept.is_active else 'inactive'}."
         }, status=status.HTTP_200_OK)
 
 

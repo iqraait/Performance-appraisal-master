@@ -21,6 +21,7 @@ import {
   RotateCcw,
   Sparkles
 } from 'lucide-react';
+import PaginationBar from '../components/PaginationBar';
 
 export default function AppraisalReports({ token, user, selectedBranch }) {
   const navigate = useNavigate();
@@ -29,15 +30,20 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
   // Tab State: 'assessments' or 'incentives'
   const searchParams = new URLSearchParams(location.search);
   const initialTab = searchParams.get('tab') === 'incentives' ? 'incentives' : 'assessments';
+  const initialSearch = searchParams.get('search') || '';
   const [activeTab, setActiveTab] = useState(initialTab);
 
-  // Sync tab with URL
+  // Sync tab & search with URL
   useEffect(() => {
     const params = new URLSearchParams(location.search);
     if (params.get('tab') === 'incentives') {
       setActiveTab('incentives');
     } else if (params.get('tab') === 'assessments') {
       setActiveTab('assessments');
+    }
+    const urlSearch = params.get('search');
+    if (urlSearch !== null) {
+      setSearch(urlSearch);
     }
   }, [location.search]);
 
@@ -53,18 +59,22 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
   const [reports, setReports] = useState([]);
   const [loading, setLoading] = useState(true);
 
-  // Appraisal Filters
-  const [search, setSearch] = useState('');
+  // Appraisal Filters (Req 1 & Req 5: default to active period)
+  const [search, setSearch] = useState(initialSearch);
   const [codeFilter, setCodeFilter] = useState('');
   const [nameFilter, setNameFilter] = useState('');
   const [deptFilter, setDeptFilter] = useState('');
   const [locFilter, setLocFilter] = useState('');
   const [desigFilter, setDesigFilter] = useState('');
-  const [periodFilter, setPeriodFilter] = useState('');
+  const [periodFilter, setPeriodFilter] = useState('active');
   const [ratingFilter, setRatingFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
+
+  // Tab 1 Pagination (Req 2)
+  const [assCurrentPage, setAssCurrentPage] = useState(1);
+  const [assPageSize, setAssPageSize] = useState(10);
 
   // Dropdown list sets
   const [depts, setDepts] = useState([]);
@@ -78,8 +88,70 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
   const [isModalOpen, setIsModalOpen] = useState(false);
 
   const getQueryString = () => {
-    return `search=${search}&code=${codeFilter}&name=${nameFilter}&department=${deptFilter}&location=${locFilter}&designation=${desigFilter}&assignment_period=${periodFilter}&rating=${ratingFilter}&start_date=${startDate}&end_date=${endDate}&status=${statusFilter}&branch=${encodeURIComponent(selectedBranch || '')}`;
+    const params = new URLSearchParams();
+    if (search.trim()) params.append('search', search.trim());
+    if (codeFilter.trim()) params.append('code', codeFilter.trim());
+    if (nameFilter.trim()) params.append('name', nameFilter.trim());
+    if (deptFilter) params.append('department', deptFilter);
+    if (locFilter) params.append('location', locFilter);
+    if (desigFilter) params.append('designation', desigFilter);
+    if (periodFilter) {
+      params.append('assignment_period', periodFilter);
+      if (periodFilter === 'all') {
+        params.append('all_periods', 'true');
+      }
+    }
+    if (ratingFilter) params.append('rating', ratingFilter);
+    if (startDate) params.append('start_date', startDate);
+    if (endDate) params.append('end_date', endDate);
+    if (statusFilter) params.append('status', statusFilter);
+    if (selectedBranch) params.append('branch', selectedBranch);
+    return params.toString();
   };
+
+  // Load filter dropdown metadata per branch (Req 1)
+  useEffect(() => {
+    const loadDropdownMeta = async () => {
+      try {
+        const metaParams = new URLSearchParams();
+        if (selectedBranch) metaParams.append('branch', selectedBranch);
+        const [metaRes, allApprRes] = await Promise.all([
+          fetch(`http://${window.location.hostname}:8000/api/meta/departments-locations/?${metaParams.toString()}`, {
+            headers: { 'Authorization': `Token ${token}` }
+          }),
+          fetch(`http://${window.location.hostname}:8000/api/appraisals/?status=all&assignment_period=all&all_periods=true&branch=${encodeURIComponent(selectedBranch || '')}`, {
+            headers: { 'Authorization': `Token ${token}` }
+          })
+        ]);
+        let metaDepts = [], metaLocs = [], metaDesigs = [];
+        if (metaRes.ok) {
+          const m = await metaRes.json();
+          metaDepts = m.departments || [];
+          metaLocs = m.locations || [];
+          metaDesigs = m.designations || [];
+        }
+        let apprDepts = [], apprLocs = [], apprDesigs = [], apprPeriods = [], apprRatings = [];
+        if (allApprRes.ok) {
+          const allData = await allApprRes.json();
+          if (Array.isArray(allData)) {
+            apprDepts = allData.map(r => r.department).filter(Boolean);
+            apprLocs = allData.map(r => r.location).filter(Boolean);
+            apprDesigs = allData.map(r => r.designation).filter(Boolean);
+            apprPeriods = allData.map(r => r.assignment_period).filter(Boolean);
+            apprRatings = allData.map(r => r.rating).filter(r => r && r !== 'Pending');
+          }
+        }
+        setDepts([...new Set([...metaDepts, ...apprDepts])].sort());
+        setLocs([...new Set([...metaLocs, ...apprLocs])].sort());
+        setDesigs([...new Set([...metaDesigs, ...apprDesigs])].sort());
+        setPeriods([...new Set(apprPeriods)].sort());
+        setRatings([...new Set(apprRatings)].sort());
+      } catch (e) {
+        // ignore metadata errors
+      }
+    };
+    if (token) loadDropdownMeta();
+  }, [token, selectedBranch]);
 
   const fetchReports = async () => {
     setLoading(true);
@@ -89,30 +161,7 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
       });
       if (response.ok) {
         const data = await response.json();
-        setReports(data);
-
-        // Derive unique dropdown sets from all records
-        if (depts.length === 0) {
-          fetch(`http://${window.location.hostname}:8000/api/appraisals/?status=all&branch=${encodeURIComponent(selectedBranch || '')}`, {
-            headers: { 'Authorization': `Token ${token}` }
-          })
-          .then(res => res.json())
-          .then(allData => {
-            if (Array.isArray(allData)) {
-              const uniqueDepts = [...new Set(allData.map(r => r.department))].filter(Boolean).sort();
-              const uniqueLocs = [...new Set(allData.map(r => r.location))].filter(Boolean).sort();
-              const uniqueDesigs = [...new Set(allData.map(r => r.designation))].filter(Boolean).sort();
-              const uniquePeriods = [...new Set(allData.map(r => r.assignment_period))].filter(Boolean).sort();
-              const uniqueRatings = [...new Set(allData.map(r => r.rating))].filter(r => r && r !== 'Pending').sort();
-              setDepts(uniqueDepts);
-              setLocs(uniqueLocs);
-              setDesigs(uniqueDesigs);
-              setPeriods(uniquePeriods);
-              setRatings(uniqueRatings);
-            }
-          })
-          .catch(() => {});
-        }
+        setReports(Array.isArray(data) ? data : []);
       } else {
         triggerToast('Failed to load appraisal reports.', 'error');
       }
@@ -124,6 +173,7 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
   };
 
   useEffect(() => {
+    setAssCurrentPage(1);
     if (activeTab === 'assessments') {
       fetchReports();
     }
@@ -182,9 +232,11 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
   const [incSearch, setIncSearch] = useState('');
   const [incDivision, setIncDivision] = useState('');
   const [incDepartment, setIncDepartment] = useState('');
+  const [incLocation, setIncLocation] = useState('');
   const [incStatus, setIncStatus] = useState('all');
+  const [incEligibility, setIncEligibility] = useState('eligible'); // 'eligible' | 'ineligible' | 'all' (Req 10)
   const [incCurrentPage, setIncCurrentPage] = useState(1);
-  const INC_PAGE_SIZE = 20;
+  const [incPageSize, setIncPageSize] = useState(10); // Req 2: 10 / 25 / 50 / 100
 
   // Multi-selection state
   const [selectedEmployeeIds, setSelectedEmployeeIds] = useState(new Set());
@@ -193,14 +245,16 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
   const [selectedIncentiveRecord, setSelectedIncentiveRecord] = useState(null);
   const [isIncentiveModalOpen, setIsIncentiveModalOpen] = useState(false);
 
-  // Load incentive periods and divisions list
+  // Load incentive periods and divisions list (branch-aware for Req 5)
   const fetchIncentivePeriodsAndMeta = async () => {
     try {
+      const bParams = new URLSearchParams();
+      if (selectedBranch) bParams.append('branch', selectedBranch);
       const [periodsRes, divRes] = await Promise.all([
-        fetch(`http://${window.location.hostname}:8000/api/incentives/periods/`, {
+        fetch(`http://${window.location.hostname}:8000/api/incentives/periods/?${bParams.toString()}`, {
           headers: { 'Authorization': `Token ${token}` }
         }),
-        fetch(`http://${window.location.hostname}:8000/api/incentives/division-rates/`, {
+        fetch(`http://${window.location.hostname}:8000/api/incentives/division-rates/?${bParams.toString()}`, {
           headers: { 'Authorization': `Token ${token}` }
         })
       ]);
@@ -208,15 +262,20 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
       if (periodsRes.ok) {
         const pData = await periodsRes.json();
         setIncentivePeriods(pData);
-        if (pData.length > 0 && !selectedPeriodId) {
-          const activeP = pData.find(p => p.is_active) || pData[0];
-          setSelectedPeriodId(activeP.id);
+        if (pData.length > 0) {
+          const stillValid = pData.find(p => String(p.id) === String(selectedPeriodId));
+          if (!stillValid) {
+            const activeP = pData.find(p => p.is_active) || pData[0];
+            setSelectedPeriodId(activeP.id);
+          }
+        } else {
+          setSelectedPeriodId('');
         }
       }
 
       if (divRes.ok) {
         const dData = await divRes.json();
-        setDivisionList(dData.map(d => d.division_name).filter(Boolean));
+        setDivisionList([...new Set(dData.map(d => d.division_name).filter(Boolean))].sort());
       }
     } catch (e) {
       console.error("Error loading incentive periods", e);
@@ -224,8 +283,8 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
   };
 
   useEffect(() => {
-    fetchIncentivePeriodsAndMeta();
-  }, []);
+    if (token) fetchIncentivePeriodsAndMeta();
+  }, [token, selectedBranch]);
 
   // Fetch incentive calculation records
   const fetchIncentiveData = async () => {
@@ -236,8 +295,10 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
         period_id: selectedPeriodId,
         division: incDivision,
         department: incDepartment,
+        location: incLocation,
         status: incStatus,
-        search: incSearch,
+        eligibility: incEligibility,
+        search: incSearch.trim(),
         branch: selectedBranch || ''
       });
       const res = await fetch(`http://${window.location.hostname}:8000/api/incentives/calculate/?${query.toString()}`, {
@@ -260,12 +321,13 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
     if (activeTab === 'incentives' && selectedPeriodId) {
       fetchIncentiveData();
     }
-  }, [activeTab, selectedPeriodId, incDivision, incDepartment, incStatus, incSearch, selectedBranch]);
+  }, [activeTab, selectedPeriodId, incDivision, incDepartment, incLocation, incStatus, incEligibility, incSearch, selectedBranch]);
 
   // Reset pagination to first page when incentive filters or period change
   useEffect(() => {
     setIncCurrentPage(1);
-  }, [selectedPeriodId, incDivision, incDepartment, incStatus, incSearch]);
+    setSelectedEmployeeIds(new Set());
+  }, [selectedPeriodId, incDivision, incDepartment, incLocation, incStatus, incEligibility, incSearch, selectedBranch]);
 
   // Selection toggle handlers
   const handleToggleSelectAll = (e) => {
@@ -351,8 +413,11 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
       period_id: selectedPeriodId,
       division: incDivision,
       department: incDepartment,
+      location: incLocation,
       status: incStatus,
-      search: incSearch
+      eligibility: incEligibility,
+      search: incSearch.trim(),
+      branch: selectedBranch || ''
     });
     const exportUrl = `http://${window.location.hostname}:8000/api/incentives/export-excel/?${query.toString()}`;
     triggerToast('Preparing Incentive Excel report...');
@@ -384,7 +449,7 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
       "Employee Code", "Employee Name", "Division", "Department", "Location",
       "Date of Joining", "Experience Months", "Level Code", "Level 1 Score",
       "Level 2 Score (Exp)", "Appraisal Marks", "Level 3 Score (Assessment)",
-      "Total Score Units", "Division Rate (INR)", "Final Incentive Amount (INR)", "Status"
+      "Total Score Units", "Division Rate (INR)", "Final Incentive Amount (INR)", "Eligibility", "Status"
     ];
     const rows = incentiveData.records.map(r => [
       `"${r.employee_code || ''}"`,
@@ -401,7 +466,8 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
       `"${r.level3_score || r.level_3_score || 0}"`,
       `"${r.total_units || r.total_unit_score || 0}"`,
       `"${r.division_rate || 0}"`,
-      `"${r.final_amount || r.final_incentive_amount || 0}"`,
+      `"${Math.round(Number(r.final_amount || r.final_incentive_amount || 0))}"`,
+      `"${r.is_eligible === false ? 'Below Min Mark' : 'Eligible'}"`,
       `"${r.status || (r.is_processed ? 'Processed' : 'Draft')}"`
     ]);
     const csvContent = "data:text/csv;charset=utf-8," + [headers.join(","), ...rows.map(e => e.join(","))].join("\n");
@@ -597,9 +663,11 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
                 onChange={(e) => setStatusFilter(e.target.value)}
                 style={{ fontWeight: statusFilter ? '600' : 'normal', color: statusFilter === 'pending' ? 'var(--color-d)' : 'inherit' }}
               >
-                <option value="">Submitted Appraisals</option>
-                <option value="pending">Pending Appraisals</option>
-                <option value="all">All (Submitted & Pending)</option>
+                <option value="">Submitted Appraisals (All)</option>
+                <option value="draft">Approval Pending (Draft)</option>
+                <option value="approved">Approved Only</option>
+                <option value="pending">Pending Appraisals (Not Assessed)</option>
+                <option value="all">All (Submitted &amp; Pending)</option>
               </select>
             </div>
 
@@ -610,10 +678,10 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
                 value={deptFilter} 
                 onChange={(e) => setDeptFilter(e.target.value)}
               >
-                {user && user.role === 'department_admin' ? (
+                {user && user.role === 'department_admin' && user.departments?.length > 0 ? (
                   <>
                     <option value="">All My Departments</option>
-                    {user.departments && user.departments.map(d => (
+                    {user.departments.map(d => (
                       <option key={d} value={d}>{d}</option>
                     ))}
                   </>
@@ -653,9 +721,25 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
 
             <div className="filter-item">
               <label className="form-label">Period</label>
-              <select className="form-control" value={periodFilter} onChange={(e) => setPeriodFilter(e.target.value)}>
-                <option value="">All Periods</option>
-                {periods.map(p => <option key={p} value={p}>{p}</option>)}
+              <select
+                className="form-control"
+                value={periodFilter}
+                onChange={(e) => setPeriodFilter(e.target.value)}
+                style={{ fontWeight: '600', borderColor: periodFilter === 'active' ? '#059669' : undefined }}
+              >
+                <option value="active">
+                  Active Period {incentivePeriods.find(p => p.is_active) ? `(${incentivePeriods.find(p => p.is_active).name})` : ''}
+                </option>
+                <option value="all">All Periods</option>
+                {incentivePeriods.map(p => (
+                  <option key={`ip_${p.id}`} value={String(p.id)}>
+                    {p.name} {p.is_active ? '★ Active' : ''}
+                  </option>
+                ))}
+                {periods
+                  .filter(pName => !incentivePeriods.some(ip => ip.name.toLowerCase() === pName.toLowerCase()))
+                  .map(p => <option key={p} value={p}>{p}</option>)
+                }
               </select>
             </div>
 
@@ -691,95 +775,129 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
             <div className="card" style={{ textAlign: 'center', padding: '40px', color: 'var(--text-muted)' }}>
               No appraisal records match the filter criteria.
             </div>
-          ) : (
-            <div className="table-container">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Code</th>
-                    <th>Employee Name</th>
-                    <th>Department</th>
-                    <th>Location</th>
-                    <th>Branch</th>
-                    <th>Designation</th>
-                    <th>Period</th>
-                    <th style={{ textAlign: 'center' }}>Perf. Marks (/100)</th>
-                    <th style={{ textAlign: 'center' }}>Deduction</th>
-                    <th style={{ textAlign: 'center' }}>Final Score (/3.0)</th>
-                    <th>Score / Rating</th>
-                    <th>Submitted Date</th>
-                    <th>Admin ID</th>
-                    <th>Action</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {reports.map((r) => {
-                    const isPending = r.is_pending || r.status === 'Pending' || r.rating === 'Pending';
-                    return (
-                      <tr key={r.id}>
-                        <td style={{ fontWeight: '600', color: 'var(--primary)' }}>{r.employee_code}</td>
-                        <td style={{ fontWeight: '500' }}>{r.employee_name}</td>
-                        <td>{r.department}</td>
-                        <td>{r.location || '-'}</td>
-                        <td title={r.branch || '-'}><span className="cell-truncated">{r.branch || '-'}</span></td>
-                        <td>{r.designation}</td>
-                        <td>{r.assignment_period || '-'}</td>
-                        <td style={{ textAlign: 'center' }}>
-                          {isPending ? '-' : (r.marks_obtained !== undefined && r.marks_obtained !== null ? r.marks_obtained : r.performance_score)}
-                        </td>
-                        <td style={{ textAlign: 'center', color: !isPending && r.total_deduction > 0 ? 'var(--color-e)' : 'inherit' }}>
-                          {isPending ? '-' : r.total_deduction}
-                        </td>
-                        <td style={{ textAlign: 'center', fontWeight: '700', color: 'var(--accent)' }}>
-                          {isPending ? '-' : Number(r.final_score).toFixed(2)}
-                        </td>
-                        <td>
-                          {isPending ? (
-                            <span className="rating-badge" style={{ backgroundColor: '#f59e0b', color: '#ffffff', fontWeight: '600' }}>
-                              Pending
-                            </span>
-                          ) : (
-                            <span className={`rating-badge ${getRatingClass(r.rating)}`}>
-                              {r.rating || `${Number(r.final_score).toFixed(2)} / 3.0`}
-                            </span>
-                          )}
-                        </td>
-                        <td style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
-                          {!isPending && r.submitted_date ? r.submitted_date.substring(0, 10) : '-'}
-                        </td>
-                        <td style={{ color: 'var(--text-main)', fontWeight: '500' }}>
-                          {!isPending && r.submitted_by_detail ? r.submitted_by_detail.username : '-'}
-                        </td>
-                        <td>
-                          <div style={{ display: 'flex', gap: '8px' }}>
-                            {isPending ? (
-                              <button
-                                onClick={() => navigate(`/appraise?code=${r.employee_code}`)}
-                                className="btn btn-primary btn-sm"
-                                style={{ padding: '4px 10px', fontSize: '12px', whiteSpace: 'nowrap' }}
-                                title="Go to Appraisal Form"
-                              >
-                                Go to Form
-                              </button>
-                            ) : (
-                              <button 
-                                onClick={() => handleViewClick(r)}
-                                className="btn btn-secondary btn-sm"
-                                style={{ padding: '6px', minWidth: 'auto' }}
-                                title="View Appraisal Details"
-                              >
-                                <Eye size={14} />
-                              </button>
-                            )}
-                          </div>
-                        </td>
+          ) : (() => {
+            const totalAssPages = Math.max(1, Math.ceil(reports.length / assPageSize));
+            const safeAssPage = Math.min(assCurrentPage, totalAssPages);
+            const pagedReports = reports.slice((safeAssPage - 1) * assPageSize, safeAssPage * assPageSize);
+
+            return (
+              <>
+                <div className="table-container">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Code</th>
+                        <th>Employee Name</th>
+                        <th>Department</th>
+                        <th>Location</th>
+                        <th>Branch</th>
+                        <th>Designation</th>
+                        <th>Period</th>
+                        <th style={{ textAlign: 'center' }}>Perf. Marks (/100)</th>
+                        <th style={{ textAlign: 'center' }}>Deduction</th>
+                        <th style={{ textAlign: 'center' }}>Final Score (/3.0)</th>
+                        <th>Score / Rating</th>
+                        <th>Status</th>
+                        <th>Submitted Date</th>
+                        <th>Admin ID</th>
+                        <th>Action</th>
                       </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
+                    </thead>
+                    <tbody>
+                      {pagedReports.map((r) => {
+                        const isPending = r.is_pending || r.status === 'Pending' || r.rating === 'Pending';
+                        return (
+                          <tr key={r.id}>
+                            <td style={{ fontWeight: '600', color: 'var(--primary)' }}>{r.employee_code}</td>
+                            <td style={{ fontWeight: '500' }}>{r.employee_name}</td>
+                            <td>{r.department}</td>
+                            <td>{r.location || '-'}</td>
+                            <td title={r.branch || '-'}><span className="cell-truncated">{r.branch || '-'}</span></td>
+                            <td>{r.designation}</td>
+                            <td>{r.assignment_period || '-'}</td>
+                            <td style={{ textAlign: 'center' }}>
+                              {isPending ? '-' : (r.marks_obtained !== undefined && r.marks_obtained !== null ? r.marks_obtained : r.performance_score)}
+                            </td>
+                            <td style={{ textAlign: 'center', color: !isPending && r.total_deduction > 0 ? 'var(--color-e)' : 'inherit' }}>
+                              {isPending ? '-' : r.total_deduction}
+                            </td>
+                            <td style={{ textAlign: 'center', fontWeight: '700', color: 'var(--accent)' }}>
+                              {isPending ? '-' : Number(r.final_score).toFixed(2)}
+                            </td>
+                            <td>
+                              {isPending ? (
+                                <span className="rating-badge" style={{ backgroundColor: '#f59e0b', color: '#ffffff', fontWeight: '600' }}>
+                                  Pending
+                                </span>
+                              ) : (
+                                <span className={`rating-badge ${getRatingClass(r.rating)}`}>
+                                  {r.rating || `${Number(r.final_score).toFixed(2)} / 3.0`}
+                                </span>
+                              )}
+                            </td>
+                            <td>
+                              {isPending ? (
+                                <span style={{ fontSize: '11px', fontWeight: '700', padding: '2px 7px', borderRadius: '4px', backgroundColor: '#fff7ed', color: '#c2410c', border: '1px solid #fed7aa' }}>
+                                  Pending
+                                </span>
+                              ) : r.status === 'Approved' ? (
+                                <span style={{ fontSize: '11px', fontWeight: '700', padding: '2px 7px', borderRadius: '4px', backgroundColor: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0' }}>
+                                  Approved
+                                </span>
+                              ) : (
+                                <span style={{ fontSize: '11px', fontWeight: '700', padding: '2px 7px', borderRadius: '4px', backgroundColor: '#fef3c7', color: '#b45309', border: '1px solid #fde68a' }}>
+                                  Approval Pending
+                                </span>
+                              )}
+                            </td>
+                            <td style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
+                              {!isPending && r.submitted_date ? r.submitted_date.substring(0, 10) : '-'}
+                            </td>
+                            <td style={{ color: 'var(--text-main)', fontWeight: '500' }}>
+                              {!isPending && r.submitted_by_detail ? r.submitted_by_detail.username : '-'}
+                            </td>
+                            <td>
+                              <div style={{ display: 'flex', gap: '8px' }}>
+                                {isPending ? (
+                                  <button
+                                    onClick={() => navigate(`/appraise?code=${r.employee_code}`)}
+                                    className="btn btn-primary btn-sm"
+                                    style={{ padding: '4px 10px', fontSize: '12px', whiteSpace: 'nowrap' }}
+                                    title="Go to Appraisal Form"
+                                  >
+                                    Go to Form
+                                  </button>
+                                ) : (
+                                  <button 
+                                    onClick={() => handleViewClick(r)}
+                                    className="btn btn-secondary btn-sm"
+                                    style={{ padding: '6px', minWidth: 'auto' }}
+                                    title="View Appraisal Details"
+                                  >
+                                    <Eye size={14} />
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                <PaginationBar
+                  currentPage={safeAssPage}
+                  pageSize={assPageSize}
+                  totalItems={reports.length}
+                  onPageChange={setAssCurrentPage}
+                  onPageSizeChange={(sz) => {
+                    setAssPageSize(sz);
+                    setAssCurrentPage(1);
+                  }}
+                />
+              </>
+            );
+          })()}
         </div>
       )}
 
@@ -819,6 +937,23 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
                     fontWeight: '600' 
                   }}>
                     Cut-off: {selectedPeriodObj.cutoff_date}
+                  </span>
+                )}
+
+                {(incentiveData.summary?.min_eligibility_marks > 0 || (selectedPeriodObj && Number(selectedPeriodObj.min_eligibility_marks) > 0)) && (
+                  <span style={{
+                    fontSize: '12px',
+                    padding: '4px 10px',
+                    borderRadius: '12px',
+                    backgroundColor: '#fef3c7',
+                    color: '#92400e',
+                    border: '1px solid #fde68a',
+                    fontWeight: '700'
+                  }}>
+                    Min Eligibility Mark: {incentiveData.summary?.min_eligibility_marks ?? selectedPeriodObj?.min_eligibility_marks} / 100
+                    {incentiveData.summary?.eligible_count !== undefined && (
+                      <> &nbsp;•&nbsp; Eligible: {incentiveData.summary.eligible_count} &nbsp;|&nbsp; Below Min: {incentiveData.summary.ineligible_count}</>
+                    )}
                   </span>
                 )}
               </div>
@@ -883,19 +1018,25 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
           {/* Incentive Summary KPI Cards */}
           <div className="grid-cols-4" style={{ gap: '16px', marginBottom: '20px' }}>
             <div className="card" style={{ padding: '16px' }}>
-              <div style={{ fontSize: '12px', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: '600' }}>Total Staff</div>
+              <div style={{ fontSize: '12px', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: '600' }}>
+                {incEligibility === 'eligible' ? 'Eligible Staff' : incEligibility === 'ineligible' ? 'Below Min Mark' : 'Total Staff'}
+              </div>
               <div style={{ fontSize: '24px', fontWeight: '700', color: 'var(--primary)', marginTop: '4px' }}>
                 {incentiveData.summary?.total_employees || 0}
               </div>
-              <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '4px' }}>Eligible for incentive</div>
+              <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '4px' }}>
+                {incentiveData.summary?.ineligible_count > 0
+                  ? `${incentiveData.summary.eligible_count} eligible / ${incentiveData.summary.ineligible_count} below min`
+                  : 'Matching current filters'}
+              </div>
             </div>
 
             <div className="card" style={{ padding: '16px' }}>
               <div style={{ fontSize: '12px', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: '600' }}>Total Incentive Payout</div>
               <div style={{ fontSize: '24px', fontWeight: '700', color: '#166534', marginTop: '4px' }}>
-                ₹{(incentiveData.summary?.total_incentive_amount || 0).toLocaleString('en-IN')}
+                ₹{Math.round(Number(incentiveData.summary?.total_incentive_amount || 0)).toLocaleString('en-IN')}
               </div>
-              <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '4px' }}>Sum of all calculated staff</div>
+              <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '4px' }}>Rounded to nearest rupee</div>
             </div>
 
             <div className="card" style={{ padding: '16px' }}>
@@ -933,6 +1074,24 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
             </div>
 
             <div className="filter-item">
+              <label className="form-label">Eligibility Filter</label>
+              <select
+                className="form-control"
+                value={incEligibility}
+                onChange={(e) => setIncEligibility(e.target.value)}
+                style={{
+                  fontWeight: '700',
+                  borderColor: incEligibility === 'ineligible' ? '#dc2626' : (incEligibility === 'eligible' ? '#059669' : undefined),
+                  color: incEligibility === 'ineligible' ? '#b91c1c' : (incEligibility === 'eligible' ? '#065f46' : 'inherit')
+                }}
+              >
+                <option value="eligible">Incentive Eligible Staff (Selected)</option>
+                <option value="ineligible">Below Minimum Mark (Not Eligible)</option>
+                <option value="all">All Staff (Eligible &amp; Below Min)</option>
+              </select>
+            </div>
+
+            <div className="filter-item">
               <label className="form-label">Division (from Excel)</label>
               <select className="form-control" value={incDivision} onChange={(e) => setIncDivision(e.target.value)}>
                 <option value="">All Divisions</option>
@@ -947,6 +1106,14 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
               <select className="form-control" value={incDepartment} onChange={(e) => setIncDepartment(e.target.value)}>
                 <option value="">All Departments</option>
                 {depts.map(d => <option key={d} value={d}>{d}</option>)}
+              </select>
+            </div>
+
+            <div className="filter-item">
+              <label className="form-label">Location</label>
+              <select className="form-control" value={incLocation} onChange={(e) => setIncLocation(e.target.value)}>
+                <option value="">All Locations</option>
+                {locs.map(l => <option key={l} value={l}>{l}</option>)}
               </select>
             </div>
 
@@ -972,21 +1139,24 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
             </div>
           </div>
 
-          {/* Incentive Table with 20-per-page Pagination */}
+          {/* Incentive Table with Selectable 10/25/50/100 Pagination */}
           {incentiveLoading ? (
             <div style={{ display: 'flex', justifyContent: 'center', padding: '50px' }}>
               <span className="spinner"></span>
             </div>
           ) : incentiveData.records?.length === 0 ? (
             <div className="card" style={{ textAlign: 'center', padding: '40px', color: 'var(--text-muted)' }}>
-              No staff incentive records found for the selected period ({selectedPeriodObj?.name || 'Active Period'}). Only staff added for this period will be displayed.
+              {incEligibility === 'ineligible'
+                ? `No staff found below the minimum eligibility mark for ${selectedPeriodObj?.name || 'this period'}.`
+                : `No staff incentive records found for the selected period (${selectedPeriodObj?.name || 'Active Period'}) and filter.`}
             </div>
           ) : (() => {
             const totalIncRecords = incentiveData.records?.length || 0;
-            const totalIncPages = Math.ceil(totalIncRecords / INC_PAGE_SIZE) || 1;
+            const totalIncPages = Math.max(1, Math.ceil(totalIncRecords / incPageSize));
+            const safeIncPage = Math.min(incCurrentPage, totalIncPages);
             const paginatedRecords = (incentiveData.records || []).slice(
-              (incCurrentPage - 1) * INC_PAGE_SIZE,
-              incCurrentPage * INC_PAGE_SIZE
+              (safeIncPage - 1) * incPageSize,
+              safeIncPage * incPageSize
             );
             return (
               <div>
@@ -1020,8 +1190,9 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
                     <tbody>
                       {paginatedRecords.map((rec) => {
                         const isChecked = selectedEmployeeIds.has(rec.employee_id);
+                        const isIneligible = rec.is_eligible === false;
                         return (
-                          <tr key={rec.employee_id} style={{ backgroundColor: isChecked ? 'rgba(234, 88, 12, 0.04)' : 'transparent' }}>
+                          <tr key={rec.employee_id} style={{ backgroundColor: isChecked ? 'rgba(234, 88, 12, 0.04)' : (isIneligible ? '#fff5f5' : 'transparent') }}>
                             <td style={{ textAlign: 'center' }}>
                               <input 
                                 type="checkbox" 
@@ -1030,7 +1201,14 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
                               />
                             </td>
                             <td style={{ fontWeight: '600', color: 'var(--primary)' }}>{rec.employee_code}</td>
-                            <td style={{ fontWeight: '500' }}>{rec.employee_name}</td>
+                            <td style={{ fontWeight: '500' }}>
+                              <div>{rec.employee_name}</div>
+                              {isIneligible && (
+                                <span style={{ display: 'inline-block', marginTop: '2px', fontSize: '10px', fontWeight: '700', color: '#b91c1c', backgroundColor: '#fee2e2', border: '1px solid #fecaca', padding: '1px 6px', borderRadius: '4px' }}>
+                                  Below Min Mark ({rec.marks_obtained ?? 0}/{rec.min_eligibility_marks})
+                                </span>
+                              )}
+                            </td>
                             <td>
                               <span style={{ fontSize: '12px', fontWeight: '600', color: '#0369a1' }}>
                                 {rec.division || 'Unassigned'}
@@ -1058,7 +1236,7 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
                             </td>
                             <td style={{ textAlign: 'center' }}>
                               <span title={`Marks: ${rec.marks_obtained || 0}/100`}>
-                                <strong style={{ color: 'var(--primary)' }}>{Number(rec.level3_score || 0).toFixed(2)}</strong>
+                                <strong style={{ color: isIneligible ? '#dc2626' : 'var(--primary)' }}>{Number(rec.level3_score || 0).toFixed(2)}</strong>
                                 <span style={{ fontSize: '11px', color: 'var(--text-muted)', marginLeft: '2px' }}>/3.0</span>
                               </span>
                             </td>
@@ -1068,8 +1246,8 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
                             <td style={{ textAlign: 'right', fontWeight: '500' }}>
                               ₹{Number(rec.division_rate || 0).toLocaleString('en-IN')}
                             </td>
-                            <td style={{ textAlign: 'right', fontWeight: '700', color: '#166534', fontSize: '14px' }}>
-                              ₹{Number(rec.final_amount || rec.final_incentive_amount || 0).toLocaleString('en-IN')}
+                            <td style={{ textAlign: 'right', fontWeight: '700', color: isIneligible ? '#991b1b' : '#166534', fontSize: '14px' }}>
+                              ₹{Math.round(Number(rec.final_amount || rec.final_incentive_amount || 0)).toLocaleString('en-IN')}
                             </td>
                             <td style={{ textAlign: 'center' }}>
                               {rec.is_processed || rec.status === 'Processed' ? (
@@ -1120,65 +1298,16 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
                   </table>
                 </div>
 
-                {/* Pagination Controls - Strictly 20 records per page */}
-                <div style={{ 
-                  display: 'flex', 
-                  justifyContent: 'space-between', 
-                  alignItems: 'center', 
-                  marginTop: '16px', 
-                  padding: '12px 18px', 
-                  backgroundColor: 'var(--card-bg, #fff)', 
-                  border: '1px solid var(--border-color)', 
-                  borderRadius: 'var(--radius-sm, 8px)', 
-                  flexWrap: 'wrap', 
-                  gap: '12px' 
-                }}>
-                  <div style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
-                    Showing <strong>{totalIncRecords > 0 ? (incCurrentPage - 1) * INC_PAGE_SIZE + 1 : 0}</strong> to <strong>{Math.min(incCurrentPage * INC_PAGE_SIZE, totalIncRecords)}</strong> of <strong>{totalIncRecords}</strong> staff records (Page {incCurrentPage} of {totalIncPages})
-                  </div>
-
-                  <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-                    <button
-                      className="btn btn-secondary btn-sm"
-                      disabled={incCurrentPage <= 1}
-                      onClick={() => setIncCurrentPage(prev => Math.max(1, prev - 1))}
-                      style={{ padding: '4px 10px', fontSize: '12px' }}
-                    >
-                      Previous
-                    </button>
-
-                    {Array.from({ length: totalIncPages }, (_, i) => i + 1)
-                      .filter(p => p === 1 || p === totalIncPages || Math.abs(p - incCurrentPage) <= 2)
-                      .map((pageNum, idx, arr) => (
-                        <React.Fragment key={pageNum}>
-                          {idx > 0 && pageNum - arr[idx - 1] > 1 && (
-                            <span style={{ padding: '0 4px', color: 'var(--text-muted)', fontSize: '12px' }}>...</span>
-                          )}
-                          <button
-                            className={`btn btn-sm ${incCurrentPage === pageNum ? 'btn-primary' : 'btn-secondary'}`}
-                            style={{ 
-                              minWidth: '32px', 
-                              padding: '4px 8px', 
-                              fontSize: '12px',
-                              fontWeight: incCurrentPage === pageNum ? '700' : 'normal'
-                            }}
-                            onClick={() => setIncCurrentPage(pageNum)}
-                          >
-                            {pageNum}
-                          </button>
-                        </React.Fragment>
-                      ))}
-
-                    <button
-                      className="btn btn-secondary btn-sm"
-                      disabled={incCurrentPage >= totalIncPages}
-                      onClick={() => setIncCurrentPage(prev => Math.min(totalIncPages, prev + 1))}
-                      style={{ padding: '4px 10px', fontSize: '12px' }}
-                    >
-                      Next
-                    </button>
-                  </div>
-                </div>
+                <PaginationBar
+                  currentPage={safeIncPage}
+                  pageSize={incPageSize}
+                  totalItems={totalIncRecords}
+                  onPageChange={setIncCurrentPage}
+                  onPageSizeChange={(sz) => {
+                    setIncPageSize(sz);
+                    setIncCurrentPage(1);
+                  }}
+                />
               </div>
             );
           })()}
@@ -1494,9 +1623,9 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
                       </div>
                     </div>
                     <div style={{ textAlign: 'right' }}>
-                      <div style={{ fontSize: '12px', opacity: 0.9 }}>TOTAL PAYABLE AMOUNT</div>
+                      <div style={{ fontSize: '12px', opacity: 0.9 }}>TOTAL PAYABLE AMOUNT (ROUNDED)</div>
                       <div style={{ fontSize: '28px', fontWeight: '800', letterSpacing: '-0.5px' }}>
-                        ₹{Number(selectedIncentiveRecord.final_amount || selectedIncentiveRecord.final_incentive_amount || 0).toLocaleString('en-IN')}
+                        ₹{Math.round(Number(selectedIncentiveRecord.final_amount || selectedIncentiveRecord.final_incentive_amount || 0)).toLocaleString('en-IN')}
                       </div>
                     </div>
                   </div>
