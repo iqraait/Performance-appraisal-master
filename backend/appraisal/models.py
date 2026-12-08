@@ -564,9 +564,11 @@ class IncentiveRecord(models.Model):
     appraisal_marks = models.FloatField(default=0.0) # marks out of 100
     level_3_score = models.FloatField(default=0.0) # final score out of 3.0
 
-    # Incentive Calculation: (Level 1 + Level 2 + Level 3) * Division Rate
+    # Incentive Calculation: ((Level 1 + Level 2 + Level 3) * Division Rate) - Deduction
     total_unit_score = models.FloatField(default=0.0)
     division_rate = models.FloatField(default=0.0)
+    deduction_amount = models.FloatField(default=0.0, help_text="Manual deduction amount (INR) subtracted from gross incentive payout")
+    deduction_reason = models.TextField(blank=True, default='', help_text="Reason/remarks for incentive deduction")
     final_incentive_amount = models.FloatField(default=0.0)
 
     # Processing metadata
@@ -583,7 +585,10 @@ class IncentiveRecord(models.Model):
 
     def calculate(self):
         self.total_unit_score = round(float(self.level_1_score or 0) + float(self.level_2_score or 0) + float(self.level_3_score or 0), 2)
-        self.final_incentive_amount = float(round_incentive_amount(self.total_unit_score * float(self.division_rate or 0)))
+        gross_amount = round_incentive_amount(self.total_unit_score * float(self.division_rate or 0))
+        deduction = max(0.0, float(self.deduction_amount or 0.0))
+        self.deduction_amount = round(deduction, 2)
+        self.final_incentive_amount = float(max(0, round_incentive_amount(gross_amount - deduction)))
 
     def save(self, *args, **kwargs):
         self.calculate()

@@ -3521,11 +3521,14 @@ def compute_employee_incentive(emp, period, div_rates_map, level_scores_map, exp
     emp_div_clean = (emp.division or '').strip().lower()
     division_rate = div_rates_map.get(emp_div_clean, 0.0)
 
-    # Total Score & Final Amount: (Level 1 + Level 2 + Level 3) * Division Rate
+    # Total Score & Final Amount: ((Level 1 + Level 2 + Level 3) * Division Rate) - Deduction
     # Rounded using standard half-up rounding (>= .5 rounds up, < .5 rounds down)
     total_unit_score = round(float(level_1_score) + float(level_2_score) + float(level_3_score), 2)
     raw_incentive_amount = total_unit_score * float(division_rate)
-    final_incentive_amount = round_incentive_amount(raw_incentive_amount)
+    gross_incentive_amount = round_incentive_amount(raw_incentive_amount)
+    deduction_amount = max(0.0, float(getattr(existing_record, 'deduction_amount', 0.0) or 0.0)) if existing_record else 0.0
+    deduction_reason = (getattr(existing_record, 'deduction_reason', '') or '').strip() if existing_record else ''
+    final_incentive_amount = max(0, round_incentive_amount(gross_incentive_amount - deduction_amount))
 
     # Minimum Incentive Eligibility Mark check (Req 10)
     min_elig_marks = float(getattr(period, 'min_eligibility_marks', 0.0) or 0.0) if period else 0.0
@@ -3584,11 +3587,15 @@ def compute_employee_incentive(emp, period, div_rates_map, level_scores_map, exp
         'is_eligible': is_eligible,
         'eligibility_status': eligibility_status,
         'min_eligibility_marks': min_elig_marks,
-        # Summary & Payout (Req 16 rounded integer)
+        # Summary & Payout (Gross, Deduction & Rounded Net Final Amount)
         'total_unit_score': total_unit_score,
         'total_units': total_unit_score,
         'division_rate': division_rate,
         'raw_incentive_amount': round(raw_incentive_amount, 2),
+        'gross_incentive_amount': gross_incentive_amount,
+        'gross_amount': gross_incentive_amount,
+        'deduction_amount': round(deduction_amount, 2),
+        'deduction_reason': deduction_reason,
         'final_incentive_amount': final_incentive_amount,
         'final_amount': final_incentive_amount,
         'status': rec_status,
@@ -3710,6 +3717,8 @@ class IncentiveCalculationView(APIView):
 
             results.append(item)
 
+        total_gross_amount = sum(r['gross_incentive_amount'] for r in results)
+        total_deduction_amount = sum(r['deduction_amount'] for r in results)
         total_amount = sum(r['final_incentive_amount'] for r in results)
         processed_count = sum(1 for r in results if r['is_processed'])
 
@@ -3721,12 +3730,104 @@ class IncentiveCalculationView(APIView):
                 'eligible_count': eligible_count,
                 'ineligible_count': ineligible_count,
                 'min_eligibility_marks': float(period.min_eligibility_marks or 0.0),
+                'total_gross_amount': round_incentive_amount(total_gross_amount),
+                'total_deduction_amount': round_incentive_amount(total_deduction_amount),
                 'total_incentive_amount': round_incentive_amount(total_amount),
                 'processed_count': processed_count,
                 'draft_count': len(results) - processed_count
             },
             'records': results
         })
+
+
+class IncentiveDeductionView(APIView):
+    """
+    Allows adding/updating a manual deduction amount and deduction reason
+    for a specific staff member in an incentive period, automatically
+    recalculating their final incentive payout.
+    """
+    permission_classes = [IsAdminUserOrReadOnly]
+
+    def post(self, request):
+        period_id = request.data.get('period_id')
+        employee_id = request.data.get('employee_id')
+        raw_deduction = request.data.get('deduction_amount', 0)
+        deduction_reason = (request.data.get('deduction_reason') or '').strip()
+
+        if not period_id or not employee_id:
+            return Response({"error": "Both period_id and employee_id are required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            deduction_val = float(raw_deduction if raw_deduction not in (None, '') else 0)
+        except (TypeError, ValueError):
+            return Response({"error": "Deduction amount must be a valid number."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if deduction_val < 0:
+            return Response({"error": "Deduction amount cannot be negative."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if deduction_val > 0 and not deduction_reason:
+            return Response({"error": "Please provide a deduction reason when adding a deduction amount."}, status=status.HTTP_400_BAD_REQUEST)
+
+        period = IncentivePeriod.objects.filter(id=period_id).first()
+        if not period:
+            return Response({"error": "Incentive period not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        emp = Employee.objects.filter(id=employee_id).first()
+        if not emp:
+            return Response({"error": "Employee not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        # Build branch-scoped calculation maps for this employee
+        b_obj = emp.branch
+        div_qs = DivisionRate.objects.filter(branch=b_obj) if b_obj else DivisionRate.objects.filter(branch__isnull=True)
+        lvl_qs = EmployeeLevelConfig.objects.filter(branch=b_obj) if b_obj else EmployeeLevelConfig.objects.filter(branch__isnull=True)
+        exp_qs = ExperienceLevelConfig.objects.filter(branch=b_obj) if b_obj else ExperienceLevelConfig.objects.filter(branch__isnull=True)
+        if not lvl_qs.exists():
+            lvl_qs = EmployeeLevelConfig.objects.all()
+        if not exp_qs.exists():
+            exp_qs = ExperienceLevelConfig.objects.all()
+
+        div_map = {d.division_name.strip().lower(): d.rate for d in div_qs}
+        lvl_map = {l.level_code.strip().upper(): l.score for l in lvl_qs}
+        for l in lvl_qs:
+            lvl_map[l.level_code.strip().lower()] = l.score
+        exp_brackets = list(exp_qs.order_by('min_months'))
+
+        appraisal = (
+            Appraisal.objects.filter(employee_code=emp.employee_code).filter(build_period_appraisal_filter(period)).order_by('-submitted_date').first()
+            or Appraisal.objects.filter(employee_code=emp.employee_code, assignment_period__in=['Annual', 'Monthly', 'Quarterly', 'Semi-Annual', '']).order_by('-submitted_date').first()
+        )
+
+        rec, created = IncentiveRecord.objects.get_or_create(period=period, employee=emp)
+        computed_base = compute_employee_incentive(emp, period, div_map, lvl_map, exp_brackets, appraisal, rec)
+
+        rec.employee_code = emp.employee_code
+        rec.employee_name = emp.name
+        rec.department = emp.department
+        rec.location = emp.location or ''
+        rec.branch = emp.branch
+        rec.designation = emp.designation
+        rec.division = emp.division or ''
+        rec.category = emp.category or ''
+        rec.employee_level = computed_base['employee_level']
+        rec.level_1_score = computed_base['level_1_score']
+        rec.joining_date = emp.date_of_joining
+        rec.cutoff_date = period.cutoff_date
+        rec.experience_months = computed_base['experience_months']
+        rec.experience_display = computed_base['experience_display']
+        rec.level_2_score = computed_base['level_2_score']
+        rec.appraisal = appraisal
+        rec.appraisal_marks = computed_base['appraisal_marks']
+        rec.level_3_score = computed_base['level_3_score']
+        rec.division_rate = computed_base['division_rate']
+        rec.deduction_amount = round(deduction_val, 2)
+        rec.deduction_reason = deduction_reason if deduction_val > 0 else ''
+        rec.save()
+
+        updated_item = compute_employee_incentive(emp, period, div_map, lvl_map, exp_brackets, appraisal, rec)
+        return Response({
+            "message": f"Deduction updated for {emp.name} ({emp.employee_code}). Final payout: ₹{updated_item['final_incentive_amount']}.",
+            "record": updated_item
+        }, status=status.HTTP_200_OK)
 
 
 class IncentiveProcessActionView(APIView):
@@ -3920,7 +4021,9 @@ class IncentiveExcelExportView(APIView):
             "Joining Date", "Cut-off Date", "Experience", 
             "Staff Level (Level 1)", "Level 1 Score", "Level 2 Score (Exp)",
             "Assessment Marks (out of 100)", "Level 3 Score (Assessment)",
-            "Total Score Units", "Division Rate (INR)", "Final Incentive Amount (INR)",
+            "Total Score Units", "Division Rate (INR)",
+            "Gross Incentive Amount (INR)", "Deduction Amount (INR)", "Deduction Reason",
+            "Final Incentive Amount (INR)",
             "Eligibility", "Status", "Processed Date", "Processed By"
         ]
 
@@ -3932,6 +4035,8 @@ class IncentiveExcelExportView(APIView):
             cell.alignment = openpyxl.styles.Alignment(horizontal="center")
 
         row_num = 2
+        total_gross = 0
+        total_deduction = 0
         total_payout = 0
 
         for emp in emp_qs.order_by('employee_code'):
@@ -3965,18 +4070,26 @@ class IncentiveExcelExportView(APIView):
             ws.cell(row=row_num, column=13, value=c['level_3_score'])
             ws.cell(row=row_num, column=14, value=c['total_unit_score'])
             ws.cell(row=row_num, column=15, value=c['division_rate'])
-            ws.cell(row=row_num, column=16, value=c['final_incentive_amount'])
-            ws.cell(row=row_num, column=17, value=c['eligibility_status'])
-            ws.cell(row=row_num, column=18, value=c['status'])
-            ws.cell(row=row_num, column=19, value=c['processed_at'])
-            ws.cell(row=row_num, column=20, value=c['processed_by'])
+            ws.cell(row=row_num, column=16, value=c['gross_incentive_amount'])
+            ws.cell(row=row_num, column=17, value=c['deduction_amount'])
+            ws.cell(row=row_num, column=18, value=c['deduction_reason'])
+            ws.cell(row=row_num, column=19, value=c['final_incentive_amount'])
+            ws.cell(row=row_num, column=20, value=c['eligibility_status'])
+            ws.cell(row=row_num, column=21, value=c['status'])
+            ws.cell(row=row_num, column=22, value=c['processed_at'])
+            ws.cell(row=row_num, column=23, value=c['processed_by'])
 
+            total_gross += c['gross_incentive_amount']
+            total_deduction += c['deduction_amount']
             total_payout += c['final_incentive_amount']
             row_num += 1
 
         # Summary Row
-        ws.cell(row=row_num, column=15, value="TOTAL PAYOUT:").font = openpyxl.styles.Font(bold=True)
-        tot_cell = ws.cell(row=row_num, column=16, value=round_incentive_amount(total_payout))
+        ws.cell(row=row_num, column=15, value="TOTALS:").font = openpyxl.styles.Font(bold=True)
+        ws.cell(row=row_num, column=16, value=round_incentive_amount(total_gross)).font = openpyxl.styles.Font(bold=True)
+        ded_cell = ws.cell(row=row_num, column=17, value=round_incentive_amount(total_deduction))
+        ded_cell.font = openpyxl.styles.Font(bold=True, color="DC2626")
+        tot_cell = ws.cell(row=row_num, column=19, value=round_incentive_amount(total_payout))
         tot_cell.font = openpyxl.styles.Font(bold=True, color="166534")
 
         for col in ws.columns:

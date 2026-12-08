@@ -19,7 +19,9 @@ import {
   ExternalLink,
   ShieldCheck,
   RotateCcw,
-  Sparkles
+  Sparkles,
+  MinusCircle,
+  Edit3
 } from 'lucide-react';
 import PaginationBar from '../components/PaginationBar';
 
@@ -245,6 +247,67 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
   const [selectedIncentiveRecord, setSelectedIncentiveRecord] = useState(null);
   const [isIncentiveModalOpen, setIsIncentiveModalOpen] = useState(false);
 
+  // Staff Deduction Modal state
+  const [deductionModalRecord, setDeductionModalRecord] = useState(null);
+  const [deductionAmountInput, setDeductionAmountInput] = useState('');
+  const [deductionReasonInput, setDeductionReasonInput] = useState('');
+  const [savingDeduction, setSavingDeduction] = useState(false);
+
+  const handleOpenDeductionModal = (rec) => {
+    setDeductionModalRecord(rec);
+    setDeductionAmountInput(rec.deduction_amount ? String(rec.deduction_amount) : '');
+    setDeductionReasonInput(rec.deduction_reason || '');
+  };
+
+  const handleSaveDeduction = async (e, overrideAmount = null, overrideReason = null) => {
+    if (e && e.preventDefault) e.preventDefault();
+    if (!deductionModalRecord || !selectedPeriodId) return;
+
+    const amt = overrideAmount !== null ? Number(overrideAmount) : Number(deductionAmountInput || 0);
+    const reason = overrideReason !== null ? overrideReason : deductionReasonInput.trim();
+
+    if (Number.isNaN(amt) || amt < 0) {
+      triggerToast('Deduction amount must be 0 or a positive number.', 'error');
+      return;
+    }
+    if (amt > 0 && !reason) {
+      triggerToast('Please enter a reason for the deduction.', 'error');
+      return;
+    }
+
+    setSavingDeduction(true);
+    try {
+      const res = await fetch(`http://${window.location.hostname}:8000/api/incentives/deduction/`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Token ${token}`
+        },
+        body: JSON.stringify({
+          period_id: selectedPeriodId,
+          employee_id: deductionModalRecord.employee_id,
+          deduction_amount: amt,
+          deduction_reason: reason
+        })
+      });
+      const result = await res.json().catch(() => ({}));
+      if (res.ok) {
+        triggerToast(result.message || 'Deduction saved and payout recalculated!');
+        setDeductionModalRecord(null);
+        await fetchIncentiveData();
+        if (result.record && selectedIncentiveRecord && selectedIncentiveRecord.employee_id === result.record.employee_id) {
+          setSelectedIncentiveRecord(result.record);
+        }
+      } else {
+        triggerToast(result.error || 'Failed to save deduction.', 'error');
+      }
+    } catch (err) {
+      triggerToast('Network error saving deduction.', 'error');
+    } finally {
+      setSavingDeduction(false);
+    }
+  };
+
   // Load incentive periods and divisions list (branch-aware for Req 5)
   const fetchIncentivePeriodsAndMeta = async () => {
     try {
@@ -449,7 +512,9 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
       "Employee Code", "Employee Name", "Division", "Department", "Location",
       "Date of Joining", "Experience Months", "Level Code", "Level 1 Score",
       "Level 2 Score (Exp)", "Appraisal Marks", "Level 3 Score (Assessment)",
-      "Total Score Units", "Division Rate (INR)", "Final Incentive Amount (INR)", "Eligibility", "Status"
+      "Total Score Units", "Division Rate (INR)", "Gross Incentive Amount (INR)",
+      "Deduction Amount (INR)", "Deduction Reason", "Final Incentive Amount (INR)",
+      "Eligibility", "Status"
     ];
     const rows = incentiveData.records.map(r => [
       `"${r.employee_code || ''}"`,
@@ -466,6 +531,9 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
       `"${r.level3_score || r.level_3_score || 0}"`,
       `"${r.total_units || r.total_unit_score || 0}"`,
       `"${r.division_rate || 0}"`,
+      `"${Math.round(Number(r.gross_amount ?? r.gross_incentive_amount ?? r.final_amount ?? 0))}"`,
+      `"${Number(r.deduction_amount || 0)}"`,
+      `"${(r.deduction_reason || '').replace(/"/g, '""')}"`,
       `"${Math.round(Number(r.final_amount || r.final_incentive_amount || 0))}"`,
       `"${r.is_eligible === false ? 'Below Min Mark' : 'Eligible'}"`,
       `"${r.status || (r.is_processed ? 'Processed' : 'Draft')}"`
@@ -1036,7 +1104,11 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
               <div style={{ fontSize: '24px', fontWeight: '700', color: '#166534', marginTop: '4px' }}>
                 ₹{Math.round(Number(incentiveData.summary?.total_incentive_amount || 0)).toLocaleString('en-IN')}
               </div>
-              <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '4px' }}>Rounded to nearest rupee</div>
+              <div style={{ fontSize: '12px', color: incentiveData.summary?.total_deduction_amount > 0 ? '#dc2626' : 'var(--text-muted)', marginTop: '4px', fontWeight: incentiveData.summary?.total_deduction_amount > 0 ? '600' : 'normal' }}>
+                {incentiveData.summary?.total_deduction_amount > 0
+                  ? `Net after -₹${Math.round(Number(incentiveData.summary.total_deduction_amount)).toLocaleString('en-IN')} deductions`
+                  : 'Rounded to nearest rupee'}
+              </div>
             </div>
 
             <div className="card" style={{ padding: '16px' }}>
@@ -1182,6 +1254,8 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
                         <th style={{ textAlign: 'center' }}>Level 3 (Appraisal)</th>
                         <th style={{ textAlign: 'center' }}>Total Units</th>
                         <th style={{ textAlign: 'right' }}>Div Rate (₹)</th>
+                        <th style={{ textAlign: 'right' }}>Gross (₹)</th>
+                        <th style={{ textAlign: 'left', minWidth: '175px' }}>Deduction &amp; Reason</th>
                         <th style={{ textAlign: 'right' }}>Final Amount (₹)</th>
                         <th style={{ textAlign: 'center' }}>Status</th>
                         <th style={{ textAlign: 'center' }}>Actions</th>
@@ -1191,6 +1265,8 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
                       {paginatedRecords.map((rec) => {
                         const isChecked = selectedEmployeeIds.has(rec.employee_id);
                         const isIneligible = rec.is_eligible === false;
+                        const grossVal = Math.round(Number(rec.gross_amount ?? rec.gross_incentive_amount ?? rec.final_amount ?? 0));
+                        const dedVal = Number(rec.deduction_amount || 0);
                         return (
                           <tr key={rec.employee_id} style={{ backgroundColor: isChecked ? 'rgba(234, 88, 12, 0.04)' : (isIneligible ? '#fff5f5' : 'transparent') }}>
                             <td style={{ textAlign: 'center' }}>
@@ -1245,6 +1321,52 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
                             </td>
                             <td style={{ textAlign: 'right', fontWeight: '500' }}>
                               ₹{Number(rec.division_rate || 0).toLocaleString('en-IN')}
+                            </td>
+                            <td style={{ textAlign: 'right', fontWeight: '600', color: '#334155' }}>
+                              ₹{grossVal.toLocaleString('en-IN')}
+                            </td>
+                            <td style={{ textAlign: 'left' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                                <div style={{ minWidth: 0 }}>
+                                  {dedVal > 0 ? (
+                                    <>
+                                      <div style={{ color: '#dc2626', fontWeight: '700', fontSize: '12.5px' }}>
+                                        -₹{dedVal.toLocaleString('en-IN')}
+                                      </div>
+                                      <div
+                                        title={rec.deduction_reason || ''}
+                                        style={{ fontSize: '11px', color: '#64748b', maxWidth: '130px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                                      >
+                                        {rec.deduction_reason || '—'}
+                                      </div>
+                                    </>
+                                  ) : (
+                                    <span style={{ fontSize: '11.5px', color: '#94a3b8' }}>₹0</span>
+                                  )}
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenDeductionModal(rec)}
+                                  title={dedVal > 0 ? 'Edit Deduction & Reason' : 'Add Deduction & Reason'}
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '3px',
+                                    padding: '3px 7px',
+                                    borderRadius: '5px',
+                                    border: dedVal > 0 ? '1px solid #fca5a5' : '1px solid #cbd5e1',
+                                    backgroundColor: dedVal > 0 ? '#fef2f2' : '#f8fafc',
+                                    color: dedVal > 0 ? '#b91c1c' : '#334155',
+                                    fontSize: '11px',
+                                    fontWeight: '600',
+                                    cursor: 'pointer',
+                                    flexShrink: 0
+                                  }}
+                                >
+                                  <Edit3 size={11} />
+                                  <span>{dedVal > 0 ? 'Edit' : 'Deduct'}</span>
+                                </button>
+                              </div>
                             </td>
                             <td style={{ textAlign: 'right', fontWeight: '700', color: isIneligible ? '#991b1b' : '#166534', fontSize: '14px' }}>
                               ₹{Math.round(Number(rec.final_amount || rec.final_incentive_amount || 0)).toLocaleString('en-IN')}
@@ -1605,6 +1727,34 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
                   </div>
                 </div>
 
+                {/* Gross & Manual Deduction Row */}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 16px', backgroundColor: Number(selectedIncentiveRecord.deduction_amount || 0) > 0 ? '#fef2f2' : '#f8fafc', border: `1px solid ${Number(selectedIncentiveRecord.deduction_amount || 0) > 0 ? '#fecaca' : '#e2e8f0'}`, borderRadius: '8px' }}>
+                  <div>
+                    <div style={{ fontWeight: '700', fontSize: '14px', color: Number(selectedIncentiveRecord.deduction_amount || 0) > 0 ? '#b91c1c' : '#1e293b' }}>
+                      Incentive Deduction
+                    </div>
+                    <div style={{ fontSize: '12px', color: '#64748b', marginTop: '2px' }}>
+                      {Number(selectedIncentiveRecord.deduction_amount || 0) > 0
+                        ? <>Reason: <strong style={{ color: '#991b1b' }}>{selectedIncentiveRecord.deduction_reason || 'No reason provided'}</strong></>
+                        : 'No manual deduction applied'}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                    <span style={{ fontSize: '18px', fontWeight: '800', color: Number(selectedIncentiveRecord.deduction_amount || 0) > 0 ? '#dc2626' : '#64748b' }}>
+                      -₹{Number(selectedIncentiveRecord.deduction_amount || 0).toLocaleString('en-IN')}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm btn-print-hide"
+                      onClick={() => handleOpenDeductionModal(selectedIncentiveRecord)}
+                      style={{ padding: '4px 10px', fontSize: '11.5px' }}
+                    >
+                      <Edit3 size={12} />
+                      <span>{Number(selectedIncentiveRecord.deduction_amount || 0) > 0 ? 'Edit' : 'Add'}</span>
+                    </button>
+                  </div>
+                </div>
+
                 {/* Final Calculation Banner */}
                 <div style={{ 
                   padding: '20px', 
@@ -1619,7 +1769,11 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
                         Final Incentive Payout Formula
                       </div>
                       <div style={{ fontSize: '14px', marginTop: '4px', opacity: 0.95 }}>
-                        Total Units ({Number(selectedIncentiveRecord.total_units || selectedIncentiveRecord.total_unit_score || 0).toFixed(2)}) × Division Rate (₹{Number(selectedIncentiveRecord.division_rate || 0).toLocaleString('en-IN')})
+                        Gross: ₹{Math.round(Number(selectedIncentiveRecord.gross_amount ?? selectedIncentiveRecord.gross_incentive_amount ?? selectedIncentiveRecord.final_amount ?? 0)).toLocaleString('en-IN')}
+                        {' '}({Number(selectedIncentiveRecord.total_units || selectedIncentiveRecord.total_unit_score || 0).toFixed(2)} units × ₹{Number(selectedIncentiveRecord.division_rate || 0).toLocaleString('en-IN')})
+                        {Number(selectedIncentiveRecord.deduction_amount || 0) > 0 && (
+                          <> &nbsp;−&nbsp; Deduction: ₹{Number(selectedIncentiveRecord.deduction_amount).toLocaleString('en-IN')}</>
+                        )}
                       </div>
                     </div>
                     <div style={{ textAlign: 'right' }}>
@@ -1686,6 +1840,112 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
           </div>
         </div>
       )}
+
+      {/* ======================================================== */}
+      {/* MODAL 3: ADD / EDIT STAFF INCENTIVE DEDUCTION            */}
+      {/* ======================================================== */}
+      {deductionModalRecord && (() => {
+        const grossAmt = Math.round(Number(deductionModalRecord.gross_amount ?? deductionModalRecord.gross_incentive_amount ?? deductionModalRecord.final_amount ?? 0));
+        const previewDed = Math.max(0, Number(deductionAmountInput || 0) || 0);
+        const previewNet = Math.max(0, Math.round(grossAmt - previewDed));
+
+        return (
+          <div className="modal-overlay" style={{ zIndex: 1300 }} onClick={() => setDeductionModalRecord(null)}>
+            <div className="modal-content" style={{ maxWidth: '500px', width: '92%' }} onClick={(e) => e.stopPropagation()}>
+              <div className="modal-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+                <h2 className="modal-title" style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '8px', fontSize: '17px' }}>
+                  <MinusCircle size={19} color="#dc2626" />
+                  <span>Staff Incentive Deduction</span>
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setDeductionModalRecord(null)}
+                  style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)' }}
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              <div style={{ padding: '12px 14px', backgroundColor: '#f8fafc', border: '1px solid var(--border-color)', borderRadius: '8px', marginBottom: '16px', fontSize: '13px' }}>
+                <div style={{ fontWeight: '700', color: '#0f172a' }}>
+                  {deductionModalRecord.employee_name} <span style={{ color: 'var(--primary)' }}>({deductionModalRecord.employee_code})</span>
+                </div>
+                <div style={{ fontSize: '12px', color: '#64748b', marginTop: '3px' }}>
+                  {deductionModalRecord.department} • {deductionModalRecord.division || 'Unassigned'} • Period: <strong>{selectedPeriodObj?.name || 'Active'}</strong>
+                </div>
+              </div>
+
+              <form onSubmit={handleSaveDeduction}>
+                <div className="form-group" style={{ marginBottom: '14px' }}>
+                  <label className="form-label" style={{ fontWeight: '700' }}>Deduction Amount (₹)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    className="form-control"
+                    placeholder="Enter deduction amount in INR (e.g. 500)"
+                    value={deductionAmountInput}
+                    onChange={(e) => setDeductionAmountInput(e.target.value)}
+                    autoFocus
+                  />
+                </div>
+
+                <div className="form-group" style={{ marginBottom: '16px' }}>
+                  <label className="form-label" style={{ fontWeight: '700' }}>
+                    Deduction Reason {previewDed > 0 && <span style={{ color: '#dc2626' }}>*</span>}
+                  </label>
+                  <textarea
+                    className="form-control"
+                    rows={3}
+                    placeholder="Enter reason for deduction (e.g. Unapproved leave, Disciplinary penalty, Asset recovery...)"
+                    value={deductionReasonInput}
+                    onChange={(e) => setDeductionReasonInput(e.target.value)}
+                    required={previewDed > 0}
+                  />
+                </div>
+
+                {/* Live Calculation Preview */}
+                <div style={{ padding: '12px 14px', borderRadius: '8px', backgroundColor: '#f0fdf4', border: '1px solid #bbf7d0', marginBottom: '18px', fontSize: '13px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '4px', color: '#334155' }}>
+                    <span>Gross Incentive Payout:</span>
+                    <strong>₹{grossAmt.toLocaleString('en-IN')}</strong>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px', color: '#dc2626' }}>
+                    <span>Manual Deduction:</span>
+                    <strong>-₹{previewDed.toLocaleString('en-IN')}</strong>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px dashed #86efac', paddingTop: '6px', fontSize: '15px', fontWeight: '800', color: '#166534' }}>
+                    <span>Final Payable Amount:</span>
+                    <span>₹{previewNet.toLocaleString('en-IN')}</span>
+                  </div>
+                </div>
+
+                <div className="modal-actions" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div>
+                    {Number(deductionModalRecord.deduction_amount || 0) > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={savingDeduction}
+                        onClick={() => handleSaveDeduction(null, 0, '')}
+                        style={{ color: '#dc2626', borderColor: '#fca5a5' }}
+                      >
+                        Remove Deduction
+                      </button>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', gap: '8px' }}>
+                    <button type="button" className="btn btn-secondary" onClick={() => setDeductionModalRecord(null)}>Cancel</button>
+                    <button type="submit" className="btn btn-primary" disabled={savingDeduction} style={{ backgroundColor: '#dc2626', borderColor: '#dc2626' }}>
+                      {savingDeduction ? 'Saving...' : 'Save Deduction'}
+                    </button>
+                  </div>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
 
     </div>
   );
