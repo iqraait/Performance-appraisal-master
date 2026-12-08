@@ -201,10 +201,10 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
     const code = params.get('code') || (user && !isAdmin ? user.username : '');
     if (code) {
       setEmployeeCode(code);
+      resetScoresToFresh();
       fetchEmployeeDetails(code);
       fetchMySubmissions(code);
       fetchEmployeeHistory(code);
-      fetchExistingAppraisal(code, assignmentPeriod);
     } else {
       setEmployeeCode('');
       setEmployeeName('');
@@ -213,7 +213,7 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
       setBranch(selectedBranch || '');
       setDesignation('');
       setDateOfJoining('');
-      setEditingAppraisalId(null);
+      resetScoresToFresh();
       if (tab === 'list') {
         fetchMySubmissions('');
       }
@@ -289,9 +289,9 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
         }
         
         triggerToast('Employee details fetched successfully!');
+        resetScoresToFresh();
         fetchMySubmissions(code);
         fetchEmployeeHistory(code);
-        fetchExistingAppraisal(code, validPeriod);
         setValidationErrors(prev => ({ ...prev, employee: null }));
       } else {
         triggerToast(data.error || 'Employee not found', 'error');
@@ -374,73 +374,28 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
   }, [employeeCode]);
 
 
-  const fetchExistingAppraisal = async (codeToQuery, periodToQuery) => {
-    const code = codeToQuery || employeeCode;
-    const activeName = (incentivePeriods.find(p => p.is_active) || {}).name;
-    const period = (periodToQuery && !['Annual', 'Monthly', 'Quarterly', 'Semi-Annual'].includes(periodToQuery))
-      ? periodToQuery
-      : (activeName || assignmentPeriod);
-    if (!code) return;
-
-    try {
-      const url = `http://${window.location.hostname}:8000/api/appraisals/?employee_code=${code}`;
-      const response = await fetch(url, {
-        headers: token ? { 'Authorization': `Token ${token}` } : {}
-      });
-      if (response.ok) {
-        const data = await response.json();
-        // Req 3: ONLY load an existing draft if it matches the CURRENT active/selected period!
-        // Never pre-fill a previous period's scores into the new evaluation form.
-        const existing = (Array.isArray(data) ? data : []).find(sub => 
-          (period && sub.assignment_period && sub.assignment_period.trim().toLowerCase() === period.trim().toLowerCase()) ||
-          (activeName && sub.assignment_period && sub.assignment_period.trim().toLowerCase() === activeName.trim().toLowerCase())
-        ) || null;
-        if (existing) {
-          setEditingAppraisalId(existing.id);
-          setAssignmentPeriod(existing.assignment_period || activeName || 'July -- Sep');
-          setScores({
-            job_competence: existing.job_competence,
-            productivity_responsibility: existing.productivity_responsibility,
-            communication_teamwork: existing.communication_teamwork,
-            professionalism_discipline: existing.professionalism_discipline,
-            initiative_improvement: existing.initiative_improvement
-          });
-          setDeductionDetails({
-            unapproved_absence: existing.total_deduction || 0,
-            late_attendance: 0,
-            misconduct: 0,
-            protocol_violation: 0,
-            written_warning: 0
-          });
-          setDepartmentStats(prev => ({
-            ...prev,
-            originalAppraisalScore: existing.final_score
-          }));
-        } else {
-          setEditingAppraisalId(null);
-          setScores({
-            job_competence: 0,
-            productivity_responsibility: 0,
-            communication_teamwork: 0,
-            professionalism_discipline: 0,
-            initiative_improvement: 0
-          });
-          setDeductionDetails({
-            unapproved_absence: 0,
-            late_attendance: 0,
-            misconduct: 0,
-            protocol_violation: 0,
-            written_warning: 0
-          });
-          setDepartmentStats(prev => ({
-            ...prev,
-            originalAppraisalScore: null
-          }));
-        }
-      }
-    } catch (err) {
-      console.error('Failed to load existing appraisal draft', err);
-    }
+  // Always start a New Appraisal completely fresh (0 marks, 0 deductions, no pre-filled previous scores)
+  // Saved drafts are ONLY loaded when the user explicitly clicks "Edit" in My Appraisals.
+  const resetScoresToFresh = () => {
+    setEditingAppraisalId(null);
+    setScores({
+      job_competence: 0,
+      productivity_responsibility: 0,
+      communication_teamwork: 0,
+      professionalism_discipline: 0,
+      initiative_improvement: 0
+    });
+    setDeductionDetails({
+      unapproved_absence: 0,
+      late_attendance: 0,
+      misconduct: 0,
+      protocol_violation: 0,
+      written_warning: 0
+    });
+    setDepartmentStats(prev => ({
+      ...prev,
+      originalAppraisalScore: null
+    }));
   };
 
   // Score Calculations
@@ -1619,9 +1574,7 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
 
                       {/* Previous Appraisal Score Reference + Eye Icon PDF Preview (Req 3) */}
                       {(() => {
-                        const priorHistory = empHistory.filter(
-                          h => h.id !== editingAppraisalId && (!assignmentPeriod || h.assignment_period !== assignmentPeriod)
-                        );
+                        const priorHistory = empHistory.filter(h => h.id !== editingAppraisalId);
                         const latestPrior = priorHistory.length > 0 ? priorHistory[0] : null;
                         return (
                           <div style={{ marginTop: '14px', padding: '12px 14px', borderRadius: '8px', backgroundColor: '#f8fafc', border: `1px solid ${latestPrior ? '#cbd5e1' : borderLight}` }}>
@@ -1702,7 +1655,7 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
                           <>
                             {/* Performance Progress Graph / Comparison Bars */}
                             {(() => {
-                              const previousAppr = empHistory.find(h => h.id !== editingAppraisalId && (!assignmentPeriod || h.assignment_period !== assignmentPeriod)) || empHistory[0];
+                              const previousAppr = empHistory.find(h => h.id !== editingAppraisalId) || empHistory[0];
                               const currentScoreNum = Number(finalScoreFormatted) || 0;
                               const prevScoreNum = Number(previousAppr?.final_score) || 0;
                               const scoreDiff = previousAppr ? Number((currentScoreNum - prevScoreNum).toFixed(2)) : null;
