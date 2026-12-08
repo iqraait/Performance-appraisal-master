@@ -1572,69 +1572,6 @@ export default function AppraisalForm({ token, user, selectedBranch }) {
                         )}
                       </div>
 
-                      {/* Previous Appraisal Score Reference + Eye Icon PDF Preview (Req 3) */}
-                      {(() => {
-                        const priorHistory = empHistory.filter(h => h.id !== editingAppraisalId);
-                        const latestPrior = priorHistory.length > 0 ? priorHistory[0] : null;
-                        return (
-                          <div style={{ marginTop: '14px', padding: '12px 14px', borderRadius: '8px', backgroundColor: '#f8fafc', border: `1px solid ${latestPrior ? '#cbd5e1' : borderLight}` }}>
-                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
-                              <div>
-                                <div style={{ fontSize: '11px', fontWeight: '700', color: '#475569', textTransform: 'uppercase', letterSpacing: '0.04em', display: 'flex', alignItems: 'center', gap: '5px' }}>
-                                  <History size={13} color={primaryBlue} />
-                                  <span>Last Previous Appraisal Score (Reference Only)</span>
-                                </div>
-                                {latestPrior ? (
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginTop: '6px', flexWrap: 'wrap' }}>
-                                    <span style={{ fontSize: '18px', fontWeight: '800', color: primaryBlue, fontFamily: 'Outfit' }}>
-                                      {Number(latestPrior.final_score || 0).toFixed(2)} <span style={{ fontSize: '12px', fontWeight: '600', color: textMedium }}>/ 3.00</span>
-                                    </span>
-                                    <span style={{ fontSize: '12px', fontWeight: '700', color: '#059669', backgroundColor: '#ecfdf5', padding: '2px 8px', borderRadius: '4px', border: '1px solid #a7f3d0' }}>
-                                      {latestPrior.marks_obtained !== undefined ? `${latestPrior.marks_obtained} / 100` : `${latestPrior.performance_score} pts`}
-                                    </span>
-                                    <span style={{ fontSize: '11px', color: textMedium, fontWeight: '600' }}>
-                                      Period: <strong style={{ color: textDark }}>{latestPrior.assignment_period || 'Previous'}</strong>
-                                    </span>
-                                    {latestPrior.rating && (
-                                      <span style={{ fontSize: '11px', fontWeight: '700', color: '#1e40af', backgroundColor: '#eff6ff', padding: '2px 7px', borderRadius: '4px', border: '1px solid #bfdbfe' }}>
-                                        {latestPrior.rating}
-                                      </span>
-                                    )}
-                                  </div>
-                                ) : (
-                                  <div style={{ fontSize: '12px', color: textMedium, marginTop: '4px', fontStyle: 'italic' }}>
-                                    {loadingEmpHistory ? 'Checking previous score...' : 'No previous period appraisal found for this staff.'}
-                                  </div>
-                                )}
-                              </div>
-                              {latestPrior && (
-                                <button
-                                  type="button"
-                                  onClick={() => setPreviewPrevAppraisal(latestPrior)}
-                                  title="View previous filled appraisal form (Read-only PDF preview)"
-                                  style={{
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: '6px',
-                                    padding: '7px 12px',
-                                    borderRadius: '6px',
-                                    border: `1px solid ${primaryBlue}`,
-                                    backgroundColor: '#eff6ff',
-                                    color: primaryBlue,
-                                    fontSize: '12px',
-                                    fontWeight: '700',
-                                    cursor: 'pointer'
-                                  }}
-                                >
-                                  <Eye size={15} />
-                                  <span>View Previous Form</span>
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })()}
-
                       {/* Previous Appraisals & Progress History Widget */}
                       <div style={{ marginTop: '16px', borderTop: `1px solid ${borderLight}`, paddingTop: '14px' }}>
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '10px' }}>
