@@ -12,6 +12,9 @@ import TraineeAssessmentForm from './pages/TraineeAssessmentForm';
 import IncentiveMaster from './pages/IncentiveMaster';
 import LocationMaster from './pages/LocationMaster';
 import DepartmentMaster from './pages/DepartmentMaster';
+import InternshipManagement from './pages/InternshipManagement';
+import UserPrivileges from './pages/UserPrivileges';
+import { hasPageAccess, hasAnyPageAccess, getFirstAccessibleRoute } from './utils/privileges';
 import iqraaLogo from './assets/iqraa-logo.png';
 
 function RedirectToLoginWithReturn() {
@@ -242,12 +245,16 @@ function App() {
   const handleLoginSuccess = (authData) => {
     localStorage.setItem('token', authData.token);
     const userData = {
+      user_id: authData.user_id,
       username: authData.username,
+      is_superuser: authData.is_superuser || authData.role === 'superuser',
       is_staff: authData.is_staff,
       role: authData.role,
       departments: authData.departments || [],
       locations: authData.locations || [],
       branches: authData.branches || [],
+      authority_departments: authData.authority_departments || [],
+      privileges: authData.privileges || { is_custom: false, allowed_pages: [] },
       department: authData.department || ''
     };
     localStorage.setItem('user', JSON.stringify(userData));
@@ -304,7 +311,9 @@ function App() {
           path="/appraise" 
           element={
             isAuthenticated && isAdmin ? (
-              needsBranchSelection ? (
+              !hasAnyPageAccess(user, ['appraisal_form', 'my_appraisals']) ? (
+                <Navigate to={getFirstAccessibleRoute(user)} replace />
+              ) : needsBranchSelection ? (
                 <BranchSelector user={user} token={token} onSelectBranch={handleSelectBranch} />
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', width: '100%' }}>
@@ -341,7 +350,9 @@ function App() {
           path="/trainee-assessment" 
           element={
             isAuthenticated && isAdmin ? (
-              needsBranchSelection ? (
+              !hasPageAccess(user, 'trainee_assessment') ? (
+                <Navigate to={getFirstAccessibleRoute(user)} replace />
+              ) : needsBranchSelection ? (
                 <BranchSelector user={user} token={token} onSelectBranch={handleSelectBranch} />
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', width: '100%' }}>
@@ -409,15 +420,17 @@ function App() {
                       <main className="main-content">
                         <TopHeader user={user} onLogout={handleLogout} onToggleSidebar={() => setIsSidebarOpen(prev => !prev)} />
                         <Routes>
-                          <Route path="/" element={<Dashboard token={token} user={user} selectedBranch={selectedBranch} />} />
-                          <Route path="/employees" element={isDeptAdmin ? <Navigate to="/appraise" replace /> : <EmployeeMaster token={token} user={user} selectedBranch={selectedBranch} />} />
-                          <Route path="/departments" element={isDeptAdmin ? <Navigate to="/appraise" replace /> : <DepartmentMaster token={token} user={user} selectedBranch={selectedBranch} />} />
-                          <Route path="/locations" element={isDeptAdmin ? <Navigate to="/appraise" replace /> : <LocationMaster token={token} user={user} selectedBranch={selectedBranch} />} />
-                          <Route path="/reports" element={<AppraisalReports token={token} user={user} selectedBranch={selectedBranch} />} />
-                          <Route path="/incentives" element={isDeptAdmin ? <Navigate to="/appraise" replace /> : <IncentiveMaster token={token} user={user} selectedBranch={selectedBranch} />} />
-                          <Route path="/training" element={isDeptAdmin ? <Navigate to="/appraise" replace /> : <TrainingMaster token={token} user={user} selectedBranch={selectedBranch} />} />
-                          <Route path="/trainee-assessment" element={isDeptAdmin ? <Navigate to="/appraise" replace /> : <TraineeAssessmentForm token={token} user={user} selectedBranch={selectedBranch} />} />
-                          <Route path="*" element={<Navigate to="/" replace />} />
+                          <Route path="/" element={hasPageAccess(user, 'dashboard') ? <Dashboard token={token} user={user} selectedBranch={selectedBranch} /> : <Navigate to={getFirstAccessibleRoute(user)} replace />} />
+                          <Route path="/employees" element={hasPageAccess(user, 'employee_master') ? <EmployeeMaster token={token} user={user} selectedBranch={selectedBranch} /> : <Navigate to={getFirstAccessibleRoute(user)} replace />} />
+                          <Route path="/departments" element={hasPageAccess(user, 'department_master') ? <DepartmentMaster token={token} user={user} selectedBranch={selectedBranch} /> : <Navigate to={getFirstAccessibleRoute(user)} replace />} />
+                          <Route path="/locations" element={hasPageAccess(user, 'location_master') ? <LocationMaster token={token} user={user} selectedBranch={selectedBranch} /> : <Navigate to={getFirstAccessibleRoute(user)} replace />} />
+                          <Route path="/reports" element={hasAnyPageAccess(user, ['appraisal_report', 'incentive_report']) ? <AppraisalReports token={token} user={user} selectedBranch={selectedBranch} /> : <Navigate to={getFirstAccessibleRoute(user)} replace />} />
+                          <Route path="/incentives" element={hasPageAccess(user, 'incentive_master') ? <IncentiveMaster token={token} user={user} selectedBranch={selectedBranch} /> : <Navigate to={getFirstAccessibleRoute(user)} replace />} />
+                          <Route path="/training" element={hasPageAccess(user, 'training_directory') ? <TrainingMaster token={token} user={user} selectedBranch={selectedBranch} /> : <Navigate to={getFirstAccessibleRoute(user)} replace />} />
+                          <Route path="/trainee-assessment" element={hasPageAccess(user, 'trainee_assessment') ? <TraineeAssessmentForm token={token} user={user} selectedBranch={selectedBranch} /> : <Navigate to={getFirstAccessibleRoute(user)} replace />} />
+                          <Route path="/internship" element={hasAnyPageAccess(user, ['internship_students', 'internship_fee_structures', 'internship_fee_collection', 'internship_reports']) ? <InternshipManagement token={token} user={user} selectedBranch={selectedBranch} /> : <Navigate to={getFirstAccessibleRoute(user)} replace />} />
+                          <Route path="/user-privileges" element={hasPageAccess(user, 'user_privileges') ? <UserPrivileges token={token} user={user} selectedBranch={selectedBranch} /> : <Navigate to={getFirstAccessibleRoute(user)} replace />} />
+                          <Route path="*" element={<Navigate to={getFirstAccessibleRoute(user)} replace />} />
                         </Routes>
                       </main>
                     </div>

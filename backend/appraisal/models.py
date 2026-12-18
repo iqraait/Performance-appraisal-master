@@ -1,3 +1,4 @@
+import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from django.db import models
 from django.core.validators import MinValueValidator, MaxValueValidator
@@ -596,5 +597,169 @@ class IncentiveRecord(models.Model):
 
     def __str__(self):
         return f"{self.employee_code} - {self.period.name}: ₹{self.final_incentive_amount} [{self.status}]"
+
+
+# =====================================================================
+# ROLE & USER PRIVILEGE MANAGEMENT (MODULE + SUB-PAGE GRANULAR ACCESS)
+# =====================================================================
+class UserPrivilege(models.Model):
+    user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='privilege')
+    is_custom_privilege = models.BooleanField(
+        default=False,
+        help_text="When enabled, user access is controlled strictly by allowed_pages instead of default role permissions"
+    )
+    allowed_pages = models.JSONField(
+        default=list,
+        blank=True,
+        help_text="List of permitted module/sub-page keys (e.g. dashboard, employee_master, internship_students, etc.)"
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "User Privilege"
+        verbose_name_plural = "User Privileges"
+
+    def __str__(self):
+        mode = "Custom" if self.is_custom_privilege else "Default"
+        return f"{self.user.username} ({mode}: {len(self.allowed_pages or [])} pages)"
+
+
+# =====================================================================
+# INTERNSHIP TRAINING MANAGEMENT & FEE COLLECTION
+# =====================================================================
+class InternshipCourse(models.Model):
+    name = models.CharField(max_length=150, unique=True)
+    description = models.CharField(max_length=255, blank=True, default='')
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['name']
+
+    def __str__(self):
+        return self.name
+
+
+class InternshipFeeStructure(models.Model):
+    name = models.CharField(max_length=150)
+    course_name = models.CharField(max_length=150, blank=True, default='')
+    duration = models.CharField(max_length=100, blank=True, default='')
+    total_fee = models.FloatField(default=0.0)
+    installments = models.JSONField(
+        default=list,
+        blank=True,
+        help_text="List of installment periods: [{'title': '1st Installment', 'amount': 5000, 'due_days': 0}, ...]"
+    )
+    description = models.TextField(blank=True, default='')
+    branch = models.ForeignKey(Branch, on_delete=models.SET_NULL, null=True, blank=True, related_name='internship_fee_structures')
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['name']
+
+    def __str__(self):
+        return f"{self.name} (₹{self.total_fee})"
+
+
+class InternshipStudent(models.Model):
+    STATUS_CHOICES = [
+        ('Active', 'Active'),
+        ('Completed', 'Completed'),
+        ('Dropped', 'Dropped'),
+    ]
+
+    registration_no = models.CharField(max_length=50, unique=True, blank=True)
+    student_name = models.CharField(max_length=150)
+    mobile = models.CharField(max_length=30)
+    course_name = models.CharField(max_length=150)
+    college_name = models.CharField(max_length=200)
+    date_of_joining = models.DateField()
+    fee_structure = models.ForeignKey(
+        InternshipFeeStructure,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='students'
+    )
+    duration = models.CharField(max_length=100)
+    has_photo = models.BooleanField(default=False, help_text="Whether student photo is submitted (Yes/No)")
+    branch = models.ForeignKey(Branch, on_delete=models.SET_NULL, null=True, blank=True, related_name='internship_students')
+    status = models.CharField(max_length=30, choices=STATUS_CHOICES, default='Active')
+    remarks = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']
+
+    def save(self, *args, **kwargs):
+        if not self.registration_no:
+            year = (self.date_of_joining or datetime.date.today()).year
+            prefix = f"INT-{year}-"
+            last = InternshipStudent.objects.filter(registration_no__startswith=prefix).order_by('-id').first()
+            next_num = 1
+            if last and last.registration_no:
+                try:
+                    next_num = int(last.registration_no.split('-')[-1]) + 1
+                except ValueError:
+                    next_num = InternshipStudent.objects.count() + 1
+            candidate = f"{prefix}{next_num:04d}"
+            while InternshipStudent.objects.filter(registration_no=candidate).exists():
+                next_num += 1
+                candidate = f"{prefix}{next_num:04d}"
+            self.registration_no = candidate
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.registration_no} - {self.student_name} ({self.course_name})"
+
+
+class InternshipFeePayment(models.Model):
+    PAYMENT_MODES = [
+        ('Cash', 'Cash'),
+        ('UPI', 'UPI'),
+        ('Card', 'Card'),
+        ('Bank Transfer', 'Bank Transfer'),
+        ('Cheque', 'Cheque'),
+    ]
+
+    receipt_number = models.CharField(max_length=60, unique=True, blank=True)
+    student = models.ForeignKey(InternshipStudent, on_delete=models.CASCADE, related_name='payments')
+    fee_structure = models.ForeignKey(InternshipFeeStructure, on_delete=models.SET_NULL, null=True, blank=True)
+    amount_paid = models.FloatField()
+    payment_date = models.DateField(default=datetime.date.today)
+    payment_mode = models.CharField(max_length=30, choices=PAYMENT_MODES, default='Cash')
+    installment_label = models.CharField(max_length=150, blank=True, default='')
+    reference_number = models.CharField(max_length=100, blank=True, default='')
+    remarks = models.TextField(blank=True, default='')
+    collected_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-payment_date', '-id']
+
+    def save(self, *args, **kwargs):
+        if not self.receipt_number:
+            year = (self.payment_date or datetime.date.today()).year
+            prefix = f"IQR-INT-{year}-"
+            last = InternshipFeePayment.objects.filter(receipt_number__startswith=prefix).order_by('-id').first()
+            next_num = 1
+            if last and last.receipt_number:
+                try:
+                    next_num = int(last.receipt_number.split('-')[-1]) + 1
+                except ValueError:
+                    next_num = InternshipFeePayment.objects.count() + 1
+            candidate = f"{prefix}{next_num:05d}"
+            while InternshipFeePayment.objects.filter(receipt_number=candidate).exists():
+                next_num += 1
+                candidate = f"{prefix}{next_num:05d}"
+            self.receipt_number = candidate
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.receipt_number} - {self.student.student_name}: ₹{self.amount_paid}"
+
 
 

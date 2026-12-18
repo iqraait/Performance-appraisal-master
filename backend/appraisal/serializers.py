@@ -4,7 +4,7 @@ from .models import (
     Employee, Appraisal, Branch, Department, DepartmentAdmin, TrainingEmployee, TrainingPeriod,
     WhatsAppConfig, EmailConfig, TraineeAssessment,
     IncentivePeriod, DivisionRate, EmployeeLevelConfig, ExperienceLevelConfig, IncentiveRecord,
-    DutyLocation
+    DutyLocation, UserPrivilege, InternshipCourse, InternshipFeeStructure, InternshipStudent, InternshipFeePayment
 )
 from django.contrib.auth.models import User
 
@@ -786,5 +786,202 @@ class DepartmentSerializer(serializers.ModelSerializer):
         instance = super().update(instance, validated_data)
         self._sync_authority_user(instance)
         return instance
+
+
+# =====================================================================
+# USER PRIVILEGES SERIALIZER
+# =====================================================================
+ALL_PRIVILEGE_PAGES = [
+    'dashboard',
+    'appraisal_form',
+    'my_appraisals',
+    'employee_master',
+    'department_master',
+    'location_master',
+    'incentive_master',
+    'user_privileges',
+    'training_directory',
+    'trainee_assessment',
+    'internship_students',
+    'internship_fee_structures',
+    'internship_fee_collection',
+    'internship_reports',
+    'appraisal_report',
+    'incentive_report',
+]
+
+
+class UserPrivilegeSerializer(serializers.ModelSerializer):
+    username = serializers.CharField(source='user.username', read_only=True)
+    first_name = serializers.CharField(source='user.first_name', read_only=True)
+    last_name = serializers.CharField(source='user.last_name', read_only=True)
+    email = serializers.CharField(source='user.email', read_only=True)
+    is_superuser = serializers.BooleanField(source='user.is_superuser', read_only=True)
+    is_staff = serializers.BooleanField(source='user.is_staff', read_only=True)
+
+    class Meta:
+        model = UserPrivilege
+        fields = [
+            'id', 'user', 'username', 'first_name', 'last_name', 'email',
+            'is_superuser', 'is_staff', 'is_custom_privilege', 'allowed_pages', 'updated_at'
+        ]
+
+
+# =====================================================================
+# INTERNSHIP TRAINING & FEE MANAGEMENT SERIALIZERS
+# =====================================================================
+class InternshipCourseSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = InternshipCourse
+        fields = '__all__'
+
+
+class InternshipFeeStructureSerializer(serializers.ModelSerializer):
+    branch_name = serializers.CharField(source='branch.name', read_only=True, default='')
+    student_count = serializers.SerializerMethodField()
+
+    class Meta:
+        model = InternshipFeeStructure
+        fields = '__all__'
+
+    def get_student_count(self, obj):
+        return obj.students.count()
+
+    def validate(self, attrs):
+        installments = attrs.get('installments', None)
+        if installments is not None:
+            cleaned = []
+            for idx, inst in enumerate(installments):
+                if not isinstance(inst, dict):
+                    continue
+                title = str(inst.get('title') or f'Installment {idx + 1}').strip()
+                try:
+                    amount = float(inst.get('amount') or 0)
+                except (TypeError, ValueError):
+                    amount = 0.0
+                try:
+                    due_days = int(inst.get('due_days') or 0)
+                except (TypeError, ValueError):
+                    due_days = 0
+                cleaned.append({'title': title, 'amount': round(max(0.0, amount), 2), 'due_days': max(0, due_days)})
+            attrs['installments'] = cleaned
+            if cleaned and not attrs.get('total_fee'):
+                attrs['total_fee'] = round(sum(i['amount'] for i in cleaned), 2)
+        return attrs
+
+
+class InternshipFeePaymentSerializer(serializers.ModelSerializer):
+    student_name = serializers.CharField(source='student.student_name', read_only=True)
+    registration_no = serializers.CharField(source='student.registration_no', read_only=True)
+    course_name = serializers.CharField(source='student.course_name', read_only=True)
+    college_name = serializers.CharField(source='student.college_name', read_only=True)
+    mobile = serializers.CharField(source='student.mobile', read_only=True)
+    duration = serializers.CharField(source='student.duration', read_only=True)
+    fee_structure_name = serializers.CharField(source='fee_structure.name', read_only=True, default='')
+    collected_by_username = serializers.CharField(source='collected_by.username', read_only=True, default='')
+
+    class Meta:
+        model = InternshipFeePayment
+        fields = '__all__'
+        read_only_fields = ['receipt_number', 'collected_by', 'created_at']
+
+
+def compute_student_fee_summary(student):
+    fs = student.fee_structure
+    total_fee = round(float(fs.total_fee or 0.0), 2) if fs else 0.0
+    payments = list(student.payments.all().order_by('payment_date', 'id'))
+    total_paid = round(sum(float(p.amount_paid or 0.0) for p in payments), 2)
+    balance_fee = round(max(0.0, total_fee - total_paid), 2)
+
+    doj = student.date_of_joining or datetime.date.today()
+    today = datetime.date.today()
+
+    raw_installments = list(fs.installments or []) if fs else []
+    if fs and not raw_installments and total_fee > 0:
+        raw_installments = [{'title': 'Full Fee (Single Installment)', 'amount': total_fee, 'due_days': 0}]
+
+    schedule = []
+    remaining_paid_pool = total_paid
+    overdue_count = 0
+    overdue_amount = 0.0
+    next_due_date = None
+
+    for idx, inst in enumerate(raw_installments):
+        title = str(inst.get('title') or f'Installment {idx + 1}').strip()
+        inst_amt = round(float(inst.get('amount') or 0.0), 2)
+        due_days = int(inst.get('due_days') or 0)
+        due_dt = doj + datetime.timedelta(days=due_days)
+
+        paid_for_inst = round(min(inst_amt, max(0.0, remaining_paid_pool)), 2)
+        remaining_paid_pool = round(max(0.0, remaining_paid_pool - paid_for_inst), 2)
+        pending_for_inst = round(max(0.0, inst_amt - paid_for_inst), 2)
+
+        if pending_for_inst <= 0.01:
+            inst_status = 'Paid'
+        elif today >= due_dt:
+            inst_status = 'Overdue'
+            overdue_count += 1
+            overdue_amount = round(overdue_amount + pending_for_inst, 2)
+        elif paid_for_inst > 0:
+            inst_status = 'Partial'
+        else:
+            inst_status = 'Pending'
+
+        if pending_for_inst > 0.01 and next_due_date is None:
+            next_due_date = due_dt.isoformat()
+
+        schedule.append({
+            'index': idx + 1,
+            'title': title,
+            'amount': inst_amt,
+            'due_days': due_days,
+            'due_date': due_dt.isoformat(),
+            'paid_amount': paid_for_inst,
+            'pending_amount': pending_for_inst,
+            'status': inst_status,
+        })
+
+    if not fs:
+        fee_status = 'No Fee Assigned'
+    elif total_fee > 0 and balance_fee <= 0.01:
+        fee_status = 'Paid'
+    elif overdue_count > 0:
+        fee_status = 'Overdue'
+    elif total_paid > 0:
+        fee_status = 'Partial'
+    else:
+        fee_status = 'Pending'
+
+    return {
+        'total_fee': total_fee,
+        'total_paid': total_paid,
+        'balance_fee': balance_fee,
+        'fee_status': fee_status,
+        'has_pending_fee': bool(fs and balance_fee > 0.01),
+        'is_overdue': overdue_count > 0,
+        'overdue_installments_count': overdue_count,
+        'overdue_amount': overdue_amount,
+        'next_due_date': next_due_date,
+        'installment_schedule': schedule,
+        'payments_count': len(payments),
+        'last_payment_date': payments[-1].payment_date.isoformat() if payments else None,
+    }
+
+
+class InternshipStudentSerializer(serializers.ModelSerializer):
+    branch = AutoCreateBranchField(slug_field='name', queryset=Branch.objects.all(), required=False, allow_null=True)
+    fee_structure_name = serializers.CharField(source='fee_structure.name', read_only=True, default='')
+    fee_structure_detail = InternshipFeeStructureSerializer(source='fee_structure', read_only=True)
+    fee_summary = serializers.SerializerMethodField()
+    payments = InternshipFeePaymentSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = InternshipStudent
+        fields = '__all__'
+        read_only_fields = ['registration_no', 'created_at', 'updated_at']
+
+    def get_fee_summary(self, obj):
+        return compute_student_fee_summary(obj)
+
 
 

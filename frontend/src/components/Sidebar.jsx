@@ -16,18 +16,19 @@ import {
   BarChart3,
   BookOpen,
   Award,
-  MapPin
+  MapPin,
+  GraduationCap,
+  CreditCard,
+  Wallet,
+  ShieldCheck
 } from 'lucide-react';
 import iqraaLogo from '../assets/iqraa-logo.png';
 import iqraaLogoWhite from '../assets/iqraa-logo-white.png';
+import { hasPageAccess, hasAnyPageAccess } from '../utils/privileges';
 
 export default function Sidebar({ user, onLogout, selectedBranch, setSelectedBranch, isOpen, onClose }) {
   const navigate = useNavigate();
   const location = useLocation();
-  const isSuperOrStaff = user && (user.is_superuser || (user.is_staff && user.role !== 'department_admin'));
-  const isDeptAdmin = user && user.role === 'department_admin';
-  const isAdmin = isSuperOrStaff || isDeptAdmin;
-  const canSeeReports = isSuperOrStaff || isDeptAdmin;
 
   const searchParams = new URLSearchParams(location.search);
   const currentTab = searchParams.get('tab');
@@ -37,6 +38,7 @@ export default function Sidebar({ user, onLogout, selectedBranch, setSelectedBra
     masterConfig: false,
     reports: false,
     trainingMaster: false,
+    internshipManagement: false,
   });
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -71,7 +73,7 @@ export default function Sidebar({ user, onLogout, selectedBranch, setSelectedBra
       name: 'Dashboard',
       to: '/',
       icon: <LayoutDashboard size={18} />,
-      visible: isAdmin,
+      visible: hasPageAccess(user, 'dashboard'),
       isActive: () => location.pathname === '/'
     },
     {
@@ -79,21 +81,21 @@ export default function Sidebar({ user, onLogout, selectedBranch, setSelectedBra
       id: 'employeeAppraisal',
       name: 'Employee Appraisal',
       icon: <UserCheck size={18} />,
-      visible: true,
+      visible: hasAnyPageAccess(user, ['appraisal_form', 'my_appraisals']),
       children: [
         {
           name: 'Appraisal Form',
           to: '/appraise',
           icon: <FileText size={18} />,
           isActive: () => location.pathname === '/appraise' && currentTab !== 'list',
-          visible: true,
+          visible: hasPageAccess(user, 'appraisal_form'),
         },
         {
           name: 'My Appraisals',
           to: '/appraise?tab=list',
           icon: <History size={18} />,
           isActive: () => location.pathname === '/appraise' && currentTab === 'list',
-          visible: true,
+          visible: hasPageAccess(user, 'my_appraisals'),
         }
       ]
     },
@@ -102,35 +104,42 @@ export default function Sidebar({ user, onLogout, selectedBranch, setSelectedBra
       id: 'masterConfig',
       name: 'Master Config',
       icon: <Settings size={18} />,
-      visible: isSuperOrStaff,
+      visible: hasAnyPageAccess(user, ['employee_master', 'department_master', 'location_master', 'incentive_master', 'user_privileges']),
       children: [
         {
           name: 'Employee Master',
           to: '/employees',
           icon: <Users size={18} />,
           isActive: () => location.pathname === '/employees',
-          visible: isSuperOrStaff,
+          visible: hasPageAccess(user, 'employee_master'),
         },
         {
           name: 'Department Master',
           to: '/departments',
           icon: <Building2 size={18} />,
           isActive: () => location.pathname === '/departments',
-          visible: isSuperOrStaff,
+          visible: hasPageAccess(user, 'department_master'),
         },
         {
           name: 'Location Master',
           to: '/locations',
           icon: <MapPin size={18} />,
           isActive: () => location.pathname === '/locations',
-          visible: isSuperOrStaff,
+          visible: hasPageAccess(user, 'location_master'),
         },
         {
           name: 'Incentive Master',
           to: '/incentives',
           icon: <Award size={18} />,
           isActive: () => location.pathname === '/incentives',
-          visible: isSuperOrStaff,
+          visible: hasPageAccess(user, 'incentive_master'),
+        },
+        {
+          name: 'User Privileges',
+          to: '/user-privileges',
+          icon: <ShieldCheck size={18} />,
+          isActive: () => location.pathname === '/user-privileges',
+          visible: hasPageAccess(user, 'user_privileges'),
         }
       ]
     },
@@ -139,21 +148,58 @@ export default function Sidebar({ user, onLogout, selectedBranch, setSelectedBra
       id: 'trainingMaster',
       name: 'Training Master',
       icon: <BookOpen size={18} />,
-      visible: isSuperOrStaff,
+      visible: hasAnyPageAccess(user, ['training_directory', 'trainee_assessment']),
       children: [
         {
           name: 'Training Directory',
           to: '/training',
           icon: <BookOpen size={18} />,
           isActive: () => location.pathname === '/training',
-          visible: isSuperOrStaff,
+          visible: hasPageAccess(user, 'training_directory'),
         },
         {
           name: 'Trainee Assessment',
           to: '/trainee-assessment',
           icon: <FileText size={18} />,
           isActive: () => location.pathname === '/trainee-assessment',
-          visible: isSuperOrStaff,
+          visible: hasPageAccess(user, 'trainee_assessment'),
+        }
+      ]
+    },
+    {
+      type: 'module',
+      id: 'internshipManagement',
+      name: 'Internship Management',
+      icon: <GraduationCap size={18} />,
+      visible: hasAnyPageAccess(user, ['internship_students', 'internship_fee_structures', 'internship_fee_collection', 'internship_reports']),
+      children: [
+        {
+          name: 'Student Profiles',
+          to: '/internship?tab=students',
+          icon: <Users size={18} />,
+          isActive: () => location.pathname === '/internship' && (!currentTab || currentTab === 'students'),
+          visible: hasPageAccess(user, 'internship_students'),
+        },
+        {
+          name: 'Fee Structures',
+          to: '/internship?tab=fee-structures',
+          icon: <CreditCard size={18} />,
+          isActive: () => location.pathname === '/internship' && currentTab === 'fee-structures',
+          visible: hasPageAccess(user, 'internship_fee_structures'),
+        },
+        {
+          name: 'Fee Collection',
+          to: '/internship?tab=fee-collection',
+          icon: <Wallet size={18} />,
+          isActive: () => location.pathname === '/internship' && currentTab === 'fee-collection',
+          visible: hasPageAccess(user, 'internship_fee_collection'),
+        },
+        {
+          name: 'Internship Reports',
+          to: '/internship?tab=reports',
+          icon: <BarChart3 size={18} />,
+          isActive: () => location.pathname === '/internship' && currentTab === 'reports',
+          visible: hasPageAccess(user, 'internship_reports'),
         }
       ]
     },
@@ -162,21 +208,21 @@ export default function Sidebar({ user, onLogout, selectedBranch, setSelectedBra
       id: 'reports',
       name: 'Reports',
       icon: <BarChart3 size={18} />,
-      visible: canSeeReports,
+      visible: hasAnyPageAccess(user, ['appraisal_report', 'incentive_report']),
       children: [
         {
           name: 'Appraisal Report',
           to: '/reports',
           icon: <FileText size={18} />,
           isActive: () => location.pathname === '/reports' && currentTab !== 'incentives',
-          visible: canSeeReports,
+          visible: hasPageAccess(user, 'appraisal_report'),
         },
         {
           name: 'Incentive Report',
           to: '/reports?tab=incentives',
           icon: <Award size={18} />,
           isActive: () => location.pathname === '/reports' && currentTab === 'incentives',
-          visible: canSeeReports,
+          visible: hasPageAccess(user, 'incentive_report'),
         }
       ]
     }

@@ -23,7 +23,8 @@ from .models import (
     Employee, Appraisal, Branch, Department, DepartmentAdmin, TrainingEmployee, TrainingPeriod,
     WhatsAppConfig, EmailConfig, TraineeAssessment,
     IncentivePeriod, DivisionRate, EmployeeLevelConfig, ExperienceLevelConfig, IncentiveRecord,
-    DutyLocation, round_incentive_amount
+    DutyLocation, round_incentive_amount,
+    UserPrivilege, InternshipCourse, InternshipFeeStructure, InternshipStudent, InternshipFeePayment
 )
 from .serializers import (
     EmployeeSerializer, AppraisalSerializer, UserSerializer, 
@@ -31,7 +32,10 @@ from .serializers import (
     EmailConfigSerializer, TraineeAssessmentSerializer,
     IncentivePeriodSerializer, DivisionRateSerializer, EmployeeLevelConfigSerializer, 
     ExperienceLevelConfigSerializer, IncentiveRecordSerializer,
-    DutyLocationSerializer, get_authority_department_for_name, can_user_approve_appraisal
+    DutyLocationSerializer, get_authority_department_for_name, can_user_approve_appraisal,
+    ALL_PRIVILEGE_PAGES, UserPrivilegeSerializer, InternshipCourseSerializer,
+    InternshipFeeStructureSerializer, InternshipStudentSerializer, InternshipFeePaymentSerializer,
+    compute_student_fee_summary
 )
 from .whatsapp_service import (
     send_trainee_assessment_reminder, check_and_send_all_due_reminders,
@@ -44,6 +48,30 @@ from .email_service import (
 )
 
 # Custom permissions
+def has_custom_privilege_profile(user):
+    if not user or not user.is_authenticated:
+        return False
+    try:
+        priv = user.privilege
+        return bool(priv.is_custom_privilege)
+    except Exception:
+        return False
+
+
+def get_user_privileges_payload(user):
+    if not user or not user.is_authenticated:
+        return {'is_custom': False, 'allowed_pages': []}
+    if user.is_superuser:
+        return {'is_custom': False, 'allowed_pages': list(ALL_PRIVILEGE_PAGES)}
+    try:
+        priv = user.privilege
+        if priv.is_custom_privilege:
+            return {'is_custom': True, 'allowed_pages': list(priv.allowed_pages or [])}
+    except Exception:
+        pass
+    return {'is_custom': False, 'allowed_pages': []}
+
+
 class IsAdminUserOrReadOnly(permissions.BasePermission):
     def has_permission(self, request, view):
         if request.user and request.user.is_authenticated:
@@ -52,6 +80,7 @@ class IsAdminUserOrReadOnly(permissions.BasePermission):
                 or request.user.is_superuser
                 or hasattr(request.user, 'department_admin')
                 or bool(get_user_authority_departments(request.user))
+                or has_custom_privilege_profile(request.user)
             )
         return False
 
@@ -660,16 +689,22 @@ class CustomAuthToken(ObtainAuthToken):
                 if not branches:
                     branches = list(Branch.objects.values_list('name', flat=True))
 
+        privileges_info = get_user_privileges_payload(user)
+        if not branches and (user.is_staff or privileges_info.get('is_custom')):
+            branches = list(Branch.objects.values_list('name', flat=True))
+
         return Response({
             'token': token.key,
             'user_id': user.pk,
             'username': user.username,
-            'is_staff': user.is_staff or user.is_superuser or hasattr(user, 'department_admin') or bool(authority_departments),
+            'is_superuser': user.is_superuser,
+            'is_staff': user.is_staff or user.is_superuser or hasattr(user, 'department_admin') or bool(authority_departments) or bool(privileges_info.get('is_custom')),
             'role': role,
             'departments': departments,
             'locations': locations,
             'branches': branches,
             'authority_departments': authority_departments,
+            'privileges': privileges_info,
             # Backwards compatibility fallback (first department or None)
             'department': departments[0] if departments else None
         })
@@ -701,14 +736,21 @@ class CurrentUserView(APIView):
                 if not branches:
                     branches = list(Branch.objects.values_list('name', flat=True))
 
+        privileges_info = get_user_privileges_payload(user)
+        if not branches and (user.is_staff or privileges_info.get('is_custom')):
+            branches = list(Branch.objects.values_list('name', flat=True))
+
         return Response({
+            'user_id': user.pk,
             'username': user.username,
-            'is_staff': user.is_staff or user.is_superuser or hasattr(user, 'department_admin') or bool(authority_departments),
+            'is_superuser': user.is_superuser,
+            'is_staff': user.is_staff or user.is_superuser or hasattr(user, 'department_admin') or bool(authority_departments) or bool(privileges_info.get('is_custom')),
             'role': role,
             'departments': departments,
             'locations': locations,
             'branches': branches,
             'authority_departments': authority_departments,
+            'privileges': privileges_info,
             'department': departments[0] if departments else None
         })
 
@@ -4306,6 +4348,669 @@ class DepartmentViewSet(viewsets.ModelViewSet):
             'is_active': dept.is_active,
             'message': f"Department '{dept.name}' is now {'active' if dept.is_active else 'inactive'}."
         }, status=status.HTTP_200_OK)
+
+
+# =====================================================================
+# USER PRIVILEGE MANAGEMENT API (MODULE & SUB-PAGE GRANULAR ACCESS)
+# =====================================================================
+PRIVILEGE_CATALOG = [
+    {
+        'module_key': 'dashboard_module',
+        'module_name': 'Dashboard',
+        'pages': [
+            {'key': 'dashboard', 'label': 'Dashboard Overview'}
+        ]
+    },
+    {
+        'module_key': 'employee_appraisal',
+        'module_name': 'Employee Appraisal',
+        'pages': [
+            {'key': 'appraisal_form', 'label': 'Appraisal Form'},
+            {'key': 'my_appraisals', 'label': 'My Appraisals'}
+        ]
+    },
+    {
+        'module_key': 'master_config',
+        'module_name': 'Master Config',
+        'pages': [
+            {'key': 'employee_master', 'label': 'Employee Master'},
+            {'key': 'department_master', 'label': 'Department Master'},
+            {'key': 'location_master', 'label': 'Location Master'},
+            {'key': 'incentive_master', 'label': 'Incentive Master'},
+            {'key': 'user_privileges', 'label': 'User Privileges'}
+        ]
+    },
+    {
+        'module_key': 'training_master',
+        'module_name': 'Training Master',
+        'pages': [
+            {'key': 'training_directory', 'label': 'Training Directory'},
+            {'key': 'trainee_assessment', 'label': 'Trainee Assessment'}
+        ]
+    },
+    {
+        'module_key': 'internship_management',
+        'module_name': 'Internship Management',
+        'pages': [
+            {'key': 'internship_students', 'label': 'Student Registration & Profiles'},
+            {'key': 'internship_fee_structures', 'label': 'Fee Structures'},
+            {'key': 'internship_fee_collection', 'label': 'Fee Collection & Receipts'},
+            {'key': 'internship_reports', 'label': 'Internship & Revenue Reports'}
+        ]
+    },
+    {
+        'module_key': 'reports',
+        'module_name': 'Reports',
+        'pages': [
+            {'key': 'appraisal_report', 'label': 'Appraisal Report'},
+            {'key': 'incentive_report', 'label': 'Incentive Report'}
+        ]
+    }
+]
+
+
+def can_manage_privileges(user):
+    if not user or not user.is_authenticated:
+        return False
+    if user.is_superuser:
+        return True
+    priv = get_user_privileges_payload(user)
+    return priv.get('is_custom') and 'user_privileges' in priv.get('allowed_pages', [])
+
+
+class UserPrivilegeManagementView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        if not can_manage_privileges(request.user):
+            return Response({"error": "Only Superusers or authorized admins can manage user privileges."}, status=status.HTTP_403_FORBIDDEN)
+
+        search = (request.query_params.get('search') or '').strip()
+        show_all = str(request.query_params.get('all_users') or '').lower() in ('true', '1', 'yes')
+
+        qs = User.objects.all().select_related('privilege', 'department_admin').order_by('-is_superuser', '-is_staff', 'username')
+        if search:
+            qs = qs.filter(
+                Q(username__icontains=search) |
+                Q(first_name__icontains=search) |
+                Q(last_name__icontains=search) |
+                Q(email__icontains=search)
+            )
+        elif not show_all:
+            # By default show staff, superusers, dept admins, and users with custom privileges
+            qs = qs.filter(
+                Q(is_superuser=True) |
+                Q(is_staff=True) |
+                Q(department_admin__isnull=False) |
+                Q(privilege__is_custom_privilege=True)
+            ).distinct()
+
+        # Optional name lookup from Employee master
+        usernames = list(qs.values_list('username', flat=True)[:500])
+        emp_names = {}
+        for code, nm in Employee.objects.filter(employee_code__in=usernames).values_list('employee_code', 'name'):
+            if code and code not in emp_names:
+                emp_names[code] = nm
+
+        users_payload = []
+        for u in qs[:500]:
+            try:
+                priv_obj = u.privilege
+                is_custom = bool(priv_obj.is_custom_privilege)
+                allowed = list(priv_obj.allowed_pages or [])
+            except Exception:
+                is_custom = False
+                allowed = []
+
+            role_label = 'Superuser' if u.is_superuser else ('Department Admin' if hasattr(u, 'department_admin') else ('Staff / Admin' if u.is_staff else 'Employee'))
+            full_name = f"{u.first_name} {u.last_name}".strip() or emp_names.get(u.username, '')
+            users_payload.append({
+                'user_id': u.id,
+                'username': u.username,
+                'full_name': full_name,
+                'email': u.email or '',
+                'is_superuser': u.is_superuser,
+                'is_staff': u.is_staff,
+                'is_active': u.is_active,
+                'role_label': role_label,
+                'is_custom_privilege': is_custom,
+                'allowed_pages': list(ALL_PRIVILEGE_PAGES) if u.is_superuser else allowed,
+            })
+
+        return Response({
+            'catalog': PRIVILEGE_CATALOG,
+            'all_pages': ALL_PRIVILEGE_PAGES,
+            'users': users_payload
+        })
+
+    def post(self, request):
+        if not can_manage_privileges(request.user):
+            return Response({"error": "Only Superusers or authorized admins can manage user privileges."}, status=status.HTTP_403_FORBIDDEN)
+
+        action_type = (request.data.get('action') or 'update').strip().lower()
+        user_id = request.data.get('user_id')
+        username = (request.data.get('username') or '').strip()
+        password = request.data.get('password') or ''
+        full_name = (request.data.get('full_name') or '').strip()
+        email = (request.data.get('email') or '').strip()
+        is_custom_privilege = bool(request.data.get('is_custom_privilege', True))
+        allowed_pages = request.data.get('allowed_pages', [])
+        if not isinstance(allowed_pages, list):
+            allowed_pages = []
+        valid_pages = [p for p in allowed_pages if p in ALL_PRIVILEGE_PAGES]
+
+        if action_type == 'create':
+            if not username:
+                return Response({"error": "Username is required."}, status=status.HTTP_400_BAD_REQUEST)
+            if User.objects.filter(username__iexact=username).exists():
+                return Response({"error": f"Username '{username}' already exists."}, status=status.HTTP_400_BAD_REQUEST)
+            pwd = password.strip() or 'Iqraa@123'
+            target_user = User.objects.create_user(
+                username=username,
+                password=pwd,
+                email=email,
+                first_name=full_name[:150],
+                is_staff=True
+            )
+        else:
+            target_user = None
+            if user_id:
+                target_user = User.objects.filter(id=user_id).first()
+            elif username:
+                target_user = User.objects.filter(username__iexact=username).first()
+            if not target_user:
+                return Response({"error": "Target user not found."}, status=status.HTTP_404_NOT_FOUND)
+            if target_user.is_superuser:
+                return Response({"error": "Superuser accounts always have full access and cannot be restricted."}, status=status.HTTP_400_BAD_REQUEST)
+            if password and password.strip():
+                target_user.set_password(password.strip())
+            if full_name:
+                target_user.first_name = full_name[:150]
+            if email:
+                target_user.email = email
+            if is_custom_privilege and not target_user.is_staff:
+                target_user.is_staff = True
+            target_user.save()
+
+        priv, _ = UserPrivilege.objects.get_or_create(user=target_user)
+        priv.is_custom_privilege = is_custom_privilege
+        priv.allowed_pages = valid_pages if is_custom_privilege else []
+        priv.save()
+
+        return Response({
+            'message': f"Privileges saved for '{target_user.username}' ({len(priv.allowed_pages)} page(s) permitted)." if is_custom_privilege else f"Reset '{target_user.username}' to default role permissions.",
+            'user_id': target_user.id,
+            'username': target_user.username,
+            'is_custom_privilege': priv.is_custom_privilege,
+            'allowed_pages': priv.allowed_pages,
+        }, status=status.HTTP_200_OK)
+
+
+# =====================================================================
+# INTERNSHIP TRAINING MANAGEMENT VIEWS
+# =====================================================================
+DEFAULT_INTERNSHIP_COURSES = [
+    'B.Sc Nursing',
+    'GNM Nursing',
+    'Pharm.D',
+    'B.Pharm',
+    'D.Pharm',
+    'BPT (Physiotherapy)',
+    'B.Sc MLT',
+    'DMLT',
+    'B.Sc Radiology & Imaging',
+    'Hospital Administration (MHA)',
+    'Clinical Nutrition & Dietetics',
+    'Biomedical Engineering',
+    'Medical Social Work (MSW)',
+    'OT & Anaesthesia Technology',
+    'Dialysis Technology',
+    'Optometry',
+    'Psychology / Counselling',
+    'Medical Records Technology',
+]
+
+
+class InternshipCourseViewSet(viewsets.ModelViewSet):
+    queryset = InternshipCourse.objects.all().order_by('name')
+    serializer_class = InternshipCourseSerializer
+    permission_classes = [IsAdminUserOrReadOnly]
+
+    def get_queryset(self):
+        if not InternshipCourse.objects.exists():
+            for cname in DEFAULT_INTERNSHIP_COURSES:
+                InternshipCourse.objects.get_or_create(name=cname)
+        qs = super().get_queryset()
+        if str(self.request.query_params.get('active_only') or '').lower() in ('true', '1'):
+            qs = qs.filter(is_active=True)
+        return qs
+
+
+class InternshipFeeStructureViewSet(viewsets.ModelViewSet):
+    queryset = InternshipFeeStructure.objects.all().select_related('branch').order_by('-created_at', 'name')
+    serializer_class = InternshipFeeStructureSerializer
+    permission_classes = [IsAdminUserOrReadOnly]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        course = (self.request.query_params.get('course_name') or '').strip()
+        active_only = (self.request.query_params.get('active_only') or '').strip().lower()
+        search = (self.request.query_params.get('search') or '').strip()
+        if course:
+            qs = qs.filter(course_name__iexact=course)
+        if active_only in ('true', '1'):
+            qs = qs.filter(is_active=True)
+        if search:
+            qs = qs.filter(Q(name__icontains=search) | Q(course_name__icontains=search) | Q(duration__icontains=search))
+        return qs
+
+
+def filter_internship_students(qs, params):
+    search = (params.get('search') or '').strip()
+    course = (params.get('course_name') or '').strip()
+    college = (params.get('college_name') or '').strip()
+    doj = (params.get('doj') or '').strip()
+    doj_from = (params.get('doj_from') or '').strip()
+    doj_to = (params.get('doj_to') or '').strip()
+    fee_structure_id = (params.get('fee_structure') or '').strip()
+    duration = (params.get('duration') or '').strip()
+    has_photo = (params.get('has_photo') or '').strip().lower()
+    status_param = (params.get('status') or '').strip()
+    branch_param = (params.get('branch') or '').strip()
+
+    if search:
+        qs = qs.filter(
+            Q(student_name__icontains=search) |
+            Q(registration_no__icontains=search) |
+            Q(mobile__icontains=search) |
+            Q(college_name__icontains=search) |
+            Q(course_name__icontains=search)
+        )
+    if course:
+        qs = qs.filter(course_name__iexact=course)
+    if college:
+        qs = qs.filter(college_name__icontains=college)
+    if doj:
+        qs = qs.filter(date_of_joining=doj)
+    if doj_from:
+        qs = qs.filter(date_of_joining__gte=doj_from)
+    if doj_to:
+        qs = qs.filter(date_of_joining__lte=doj_to)
+    if fee_structure_id and fee_structure_id.isdigit():
+        qs = qs.filter(fee_structure_id=int(fee_structure_id))
+    elif fee_structure_id.lower() == 'unassigned':
+        qs = qs.filter(fee_structure__isnull=True)
+    if duration:
+        qs = qs.filter(duration__iexact=duration)
+    if has_photo in ('yes', 'true', '1'):
+        qs = qs.filter(has_photo=True)
+    elif has_photo in ('no', 'false', '0'):
+        qs = qs.filter(has_photo=False)
+    if status_param and status_param.lower() != 'all':
+        qs = qs.filter(status__iexact=status_param)
+    if branch_param:
+        qs = qs.filter(Q(branch__name__iexact=branch_param) | Q(branch__isnull=True))
+    return qs
+
+
+class InternshipStudentViewSet(viewsets.ModelViewSet):
+    queryset = InternshipStudent.objects.all().select_related('fee_structure', 'branch').prefetch_related('payments').order_by('-created_at', '-id')
+    serializer_class = InternshipStudentSerializer
+    permission_classes = [IsAdminUserOrReadOnly]
+
+    def get_queryset(self):
+        return filter_internship_students(super().get_queryset(), self.request.query_params)
+
+    def list(self, request, *args, **kwargs):
+        qs = self.get_queryset()
+        serializer = self.get_serializer(qs, many=True)
+        data = serializer.data
+        fee_status_filter = (request.query_params.get('fee_status') or '').strip().lower()
+        if fee_status_filter and fee_status_filter != 'all':
+            if fee_status_filter == 'pending':
+                data = [d for d in data if d.get('fee_summary', {}).get('has_pending_fee')]
+            elif fee_status_filter == 'overdue':
+                data = [d for d in data if d.get('fee_summary', {}).get('is_overdue')]
+            elif fee_status_filter == 'paid':
+                data = [d for d in data if d.get('fee_summary', {}).get('fee_status') == 'Paid']
+            elif fee_status_filter == 'no_fee':
+                data = [d for d in data if d.get('fee_summary', {}).get('fee_status') == 'No Fee Assigned']
+        return Response(data)
+
+    @action(detail=False, methods=['get'], url_path='meta')
+    def meta(self, request):
+        if not InternshipCourse.objects.exists():
+            for cname in DEFAULT_INTERNSHIP_COURSES:
+                InternshipCourse.objects.get_or_create(name=cname)
+        courses = sorted(list(set(
+            list(InternshipCourse.objects.filter(is_active=True).values_list('name', flat=True)) +
+            list(InternshipStudent.objects.exclude(course_name='').values_list('course_name', flat=True).distinct())
+        )))
+        colleges = sorted(list(InternshipStudent.objects.exclude(college_name='').values_list('college_name', flat=True).distinct()))
+        durations = sorted(list(set(
+            ['15 Days', '1 Month', '2 Months', '3 Months', '6 Months', '1 Year'] +
+            list(InternshipStudent.objects.exclude(duration='').values_list('duration', flat=True).distinct()) +
+            list(InternshipFeeStructure.objects.exclude(duration='').values_list('duration', flat=True).distinct())
+        )))
+        fee_structures = InternshipFeeStructureSerializer(
+            InternshipFeeStructure.objects.filter(is_active=True).order_by('name'), many=True
+        ).data
+        return Response({
+            'courses': courses,
+            'colleges': colleges,
+            'durations': durations,
+            'fee_structures': fee_structures,
+        })
+
+
+class InternshipFeePaymentViewSet(viewsets.ModelViewSet):
+    queryset = InternshipFeePayment.objects.all().select_related('student', 'fee_structure', 'collected_by').order_by('-payment_date', '-id')
+    serializer_class = InternshipFeePaymentSerializer
+    permission_classes = [IsAdminUserOrReadOnly]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        params = self.request.query_params
+        student_id = (params.get('student') or '').strip()
+        date_from = (params.get('date_from') or '').strip()
+        date_to = (params.get('date_to') or '').strip()
+        course = (params.get('course_name') or '').strip()
+        college = (params.get('college_name') or '').strip()
+        fee_structure_id = (params.get('fee_structure') or '').strip()
+        payment_mode = (params.get('payment_mode') or '').strip()
+        search = (params.get('search') or '').strip()
+
+        if student_id and student_id.isdigit():
+            qs = qs.filter(student_id=int(student_id))
+        if date_from:
+            qs = qs.filter(payment_date__gte=date_from)
+        if date_to:
+            qs = qs.filter(payment_date__lte=date_to)
+        if course:
+            qs = qs.filter(student__course_name__iexact=course)
+        if college:
+            qs = qs.filter(student__college_name__icontains=college)
+        if fee_structure_id and fee_structure_id.isdigit():
+            qs = qs.filter(Q(fee_structure_id=int(fee_structure_id)) | Q(student__fee_structure_id=int(fee_structure_id)))
+        if payment_mode and payment_mode.lower() != 'all':
+            qs = qs.filter(payment_mode__iexact=payment_mode)
+        if search:
+            qs = qs.filter(
+                Q(receipt_number__icontains=search) |
+                Q(student__student_name__icontains=search) |
+                Q(student__registration_no__icontains=search) |
+                Q(student__mobile__icontains=search)
+            )
+        return qs
+
+    def create(self, request, *args, **kwargs):
+        student_id = request.data.get('student')
+        try:
+            amount_paid = float(request.data.get('amount_paid') or 0)
+        except (TypeError, ValueError):
+            return Response({"error": "Valid payment amount is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if amount_paid <= 0:
+            return Response({"error": "Payment amount must be greater than 0."}, status=status.HTTP_400_BAD_REQUEST)
+
+        student = InternshipStudent.objects.select_related('fee_structure').filter(id=student_id).first()
+        if not student:
+            return Response({"error": "Student not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if not student.fee_structure:
+            return Response({"error": "Please assign a Fee Structure to this student before collecting fees."}, status=status.HTTP_400_BAD_REQUEST)
+
+        payment_date_raw = request.data.get('payment_date')
+        payment_date = datetime.date.today()
+        if payment_date_raw:
+            try:
+                payment_date = datetime.date.fromisoformat(str(payment_date_raw).strip()[:10])
+            except ValueError:
+                payment_date = datetime.date.today()
+
+        payment = InternshipFeePayment.objects.create(
+            student=student,
+            fee_structure=student.fee_structure,
+            amount_paid=round(amount_paid, 2),
+            payment_date=payment_date,
+            payment_mode=(request.data.get('payment_mode') or 'Cash').strip(),
+            installment_label=(request.data.get('installment_label') or '').strip(),
+            reference_number=(request.data.get('reference_number') or '').strip(),
+            remarks=(request.data.get('remarks') or '').strip(),
+            collected_by=request.user if request.user.is_authenticated else None
+        )
+
+        receipt_data = InternshipFeePaymentSerializer(payment).data
+        updated_student = InternshipStudentSerializer(student).data
+        return Response({
+            'message': f"Fee collected successfully! Receipt No: {payment.receipt_number}",
+            'receipt': receipt_data,
+            'student': updated_student,
+        }, status=status.HTTP_201_CREATED)
+
+
+class InternshipReportsView(APIView):
+    permission_classes = [IsAdminUserOrReadOnly]
+
+    def get(self, request):
+        params = request.query_params
+        students_qs = filter_internship_students(
+            InternshipStudent.objects.all().select_related('fee_structure', 'branch').prefetch_related('payments').order_by('-date_of_joining', 'student_name'),
+            params
+        )
+        fee_status_filter = (params.get('fee_status') or '').strip().lower()
+
+        student_rows = []
+        total_fees_sum = 0.0
+        total_paid_sum = 0.0
+        total_balance_sum = 0.0
+        overdue_students_count = 0
+        paid_students_count = 0
+
+        for stu in students_qs:
+            summary = compute_student_fee_summary(stu)
+            if fee_status_filter and fee_status_filter != 'all':
+                if fee_status_filter == 'pending' and not summary['has_pending_fee']:
+                    continue
+                elif fee_status_filter == 'overdue' and not summary['is_overdue']:
+                    continue
+                elif fee_status_filter == 'paid' and summary['fee_status'] != 'Paid':
+                    continue
+                elif fee_status_filter == 'no_fee' and summary['fee_status'] != 'No Fee Assigned':
+                    continue
+
+            total_fees_sum += summary['total_fee']
+            total_paid_sum += summary['total_paid']
+            total_balance_sum += summary['balance_fee']
+            if summary['is_overdue']:
+                overdue_students_count += 1
+            if summary['fee_status'] == 'Paid':
+                paid_students_count += 1
+
+            student_rows.append({
+                'id': stu.id,
+                'registration_no': stu.registration_no,
+                'student_name': stu.student_name,
+                'mobile': stu.mobile,
+                'course_name': stu.course_name,
+                'college_name': stu.college_name,
+                'date_of_joining': stu.date_of_joining.isoformat() if stu.date_of_joining else '',
+                'duration': stu.duration,
+                'has_photo': stu.has_photo,
+                'status': stu.status,
+                'fee_structure_id': stu.fee_structure_id,
+                'fee_structure_name': stu.fee_structure.name if stu.fee_structure else 'Not Assigned',
+                **summary,
+            })
+
+        # Revenue Report (receipts filtered by date range & common filters)
+        payments_qs = InternshipFeePayment.objects.all().select_related('student', 'fee_structure', 'collected_by').order_by('-payment_date', '-id')
+        date_from = (params.get('date_from') or '').strip()
+        date_to = (params.get('date_to') or '').strip()
+        payment_mode = (params.get('payment_mode') or '').strip()
+        course = (params.get('course_name') or '').strip()
+        college = (params.get('college_name') or '').strip()
+        fee_structure_id = (params.get('fee_structure') or '').strip()
+        duration = (params.get('duration') or '').strip()
+        search = (params.get('search') or '').strip()
+        branch_param = (params.get('branch') or '').strip()
+
+        if date_from:
+            payments_qs = payments_qs.filter(payment_date__gte=date_from)
+        if date_to:
+            payments_qs = payments_qs.filter(payment_date__lte=date_to)
+        if payment_mode and payment_mode.lower() != 'all':
+            payments_qs = payments_qs.filter(payment_mode__iexact=payment_mode)
+        if course:
+            payments_qs = payments_qs.filter(student__course_name__iexact=course)
+        if college:
+            payments_qs = payments_qs.filter(student__college_name__icontains=college)
+        if fee_structure_id and fee_structure_id.isdigit():
+            payments_qs = payments_qs.filter(Q(fee_structure_id=int(fee_structure_id)) | Q(student__fee_structure_id=int(fee_structure_id)))
+        if duration:
+            payments_qs = payments_qs.filter(student__duration__iexact=duration)
+        if branch_param:
+            payments_qs = payments_qs.filter(Q(student__branch__name__iexact=branch_param) | Q(student__branch__isnull=True))
+        if search:
+            payments_qs = payments_qs.filter(
+                Q(receipt_number__icontains=search) |
+                Q(student__student_name__icontains=search) |
+                Q(student__registration_no__icontains=search) |
+                Q(student__mobile__icontains=search)
+            )
+
+        receipts_serialized = InternshipFeePaymentSerializer(payments_qs, many=True).data
+        revenue_total = round(sum(float(r['amount_paid'] or 0) for r in receipts_serialized), 2)
+
+        by_mode = {}
+        by_course = {}
+        by_structure = {}
+        for r in receipts_serialized:
+            m = r['payment_mode'] or 'Cash'
+            by_mode[m] = round(by_mode.get(m, 0.0) + float(r['amount_paid'] or 0), 2)
+            c = r['course_name'] or 'Unassigned'
+            by_course[c] = round(by_course.get(c, 0.0) + float(r['amount_paid'] or 0), 2)
+            fsn = r['fee_structure_name'] or 'Unassigned'
+            by_structure[fsn] = round(by_structure.get(fsn, 0.0) + float(r['amount_paid'] or 0), 2)
+
+        return Response({
+            'summary': {
+                'total_students': len(student_rows),
+                'total_fees': round(total_fees_sum, 2),
+                'total_fee_paid': round(total_paid_sum, 2),
+                'total_balance': round(total_balance_sum, 2),
+                'overdue_students_count': overdue_students_count,
+                'paid_students_count': paid_students_count,
+                'revenue_total': revenue_total,
+                'receipts_count': len(receipts_serialized),
+            },
+            'students': student_rows,
+            'revenue': {
+                'total_collected': revenue_total,
+                'receipts_count': len(receipts_serialized),
+                'by_payment_mode': [{'label': k, 'amount': v} for k, v in sorted(by_mode.items(), key=lambda x: -x[1])],
+                'by_course': [{'label': k, 'amount': v} for k, v in sorted(by_course.items(), key=lambda x: -x[1])],
+                'by_fee_structure': [{'label': k, 'amount': v} for k, v in sorted(by_structure.items(), key=lambda x: -x[1])],
+                'receipts': receipts_serialized,
+            }
+        })
+
+
+class InternshipReportExportView(APIView):
+    permission_classes = [IsAdminUserOrReadOnly]
+
+    def get(self, request):
+        report_type = (request.query_params.get('report_type') or 'students').strip().lower()
+        data_resp = InternshipReportsView().get(request)
+        payload = data_resp.data
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        header_fill = openpyxl.styles.PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+        header_font = openpyxl.styles.Font(bold=True, color="FFFFFF")
+
+        if report_type == 'revenue':
+            ws.title = "Revenue Report"
+            headers = [
+                "Receipt Number", "Payment Date", "Reg No", "Student Name", "Mobile",
+                "Course", "College", "Fee Structure", "Installment", "Payment Mode",
+                "Reference No", "Amount Paid (INR)", "Collected By", "Remarks"
+            ]
+            for col_i, h in enumerate(headers, 1):
+                cell = ws.cell(row=1, column=col_i, value=h)
+                cell.font = header_font
+                cell.fill = header_fill
+            row_i = 2
+            total_rev = 0.0
+            for r in payload['revenue']['receipts']:
+                ws.cell(row=row_i, column=1, value=r['receipt_number'])
+                ws.cell(row=row_i, column=2, value=r['payment_date'])
+                ws.cell(row=row_i, column=3, value=r['registration_no'])
+                ws.cell(row=row_i, column=4, value=r['student_name'])
+                ws.cell(row=row_i, column=5, value=r['mobile'])
+                ws.cell(row=row_i, column=6, value=r['course_name'])
+                ws.cell(row=row_i, column=7, value=r['college_name'])
+                ws.cell(row=row_i, column=8, value=r['fee_structure_name'])
+                ws.cell(row=row_i, column=9, value=r['installment_label'])
+                ws.cell(row=row_i, column=10, value=r['payment_mode'])
+                ws.cell(row=row_i, column=11, value=r['reference_number'])
+                ws.cell(row=row_i, column=12, value=r['amount_paid'])
+                ws.cell(row=row_i, column=13, value=r['collected_by_username'])
+                ws.cell(row=row_i, column=14, value=r['remarks'])
+                total_rev += float(r['amount_paid'] or 0)
+                row_i += 1
+            ws.cell(row=row_i, column=11, value="TOTAL REVENUE:").font = openpyxl.styles.Font(bold=True)
+            ws.cell(row=row_i, column=12, value=round(total_rev, 2)).font = openpyxl.styles.Font(bold=True, color="166534")
+            filename = f"internship_revenue_report_{datetime.date.today().isoformat()}.xlsx"
+        else:
+            ws.title = "Fees Report" if report_type == 'fees' else "Student Report"
+            headers = [
+                "Reg No", "Student Name", "Mobile", "Course Name", "College Name",
+                "DOJ", "Duration", "Photo", "Assigned Fee Structure",
+                "Total Fee (INR)", "Fee Paid (INR)", "Pending Balance (INR)",
+                "Fee Status", "Last Payment Date", "Status"
+            ]
+            for col_i, h in enumerate(headers, 1):
+                cell = ws.cell(row=1, column=col_i, value=h)
+                cell.font = header_font
+                cell.fill = header_fill
+            row_i = 2
+            tot_f = tot_p = tot_b = 0.0
+            for s in payload['students']:
+                ws.cell(row=row_i, column=1, value=s['registration_no'])
+                ws.cell(row=row_i, column=2, value=s['student_name'])
+                ws.cell(row=row_i, column=3, value=s['mobile'])
+                ws.cell(row=row_i, column=4, value=s['course_name'])
+                ws.cell(row=row_i, column=5, value=s['college_name'])
+                ws.cell(row=row_i, column=6, value=s['date_of_joining'])
+                ws.cell(row=row_i, column=7, value=s['duration'])
+                ws.cell(row=row_i, column=8, value='Yes' if s['has_photo'] else 'No')
+                ws.cell(row=row_i, column=9, value=s['fee_structure_name'])
+                ws.cell(row=row_i, column=10, value=s['total_fee'])
+                ws.cell(row=row_i, column=11, value=s['total_paid'])
+                ws.cell(row=row_i, column=12, value=s['balance_fee'])
+                ws.cell(row=row_i, column=13, value=s['fee_status'])
+                ws.cell(row=row_i, column=14, value=s['last_payment_date'] or '-')
+                ws.cell(row=row_i, column=15, value=s['status'])
+                tot_f += float(s['total_fee'] or 0)
+                tot_p += float(s['total_paid'] or 0)
+                tot_b += float(s['balance_fee'] or 0)
+                row_i += 1
+            ws.cell(row=row_i, column=9, value="TOTALS:").font = openpyxl.styles.Font(bold=True)
+            ws.cell(row=row_i, column=10, value=round(tot_f, 2)).font = openpyxl.styles.Font(bold=True)
+            ws.cell(row=row_i, column=11, value=round(tot_p, 2)).font = openpyxl.styles.Font(bold=True, color="166534")
+            ws.cell(row=row_i, column=12, value=round(tot_b, 2)).font = openpyxl.styles.Font(bold=True, color="DC2626")
+            filename = f"internship_{report_type}_report_{datetime.date.today().isoformat()}.xlsx"
+
+        for col in ws.columns:
+            max_len = max(len(str(cell.value or '')) for cell in col)
+            ws.column_dimensions[col[0].column_letter].width = max(max_len + 3, 12)
+
+        response = HttpResponse(content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        response["Content-Disposition"] = f"attachment; filename={filename}"
+        wb.save(response)
+        return response
+
 
 
 

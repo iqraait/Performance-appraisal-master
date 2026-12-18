@@ -28,7 +28,14 @@ from .views import (
     IncentiveProcessActionView,
     IncentiveExcelExportView,
     DutyLocationViewSet,
-    DepartmentViewSet
+    DepartmentViewSet,
+    UserPrivilegeManagementView,
+    InternshipCourseViewSet,
+    InternshipFeeStructureViewSet,
+    InternshipStudentViewSet,
+    InternshipFeePaymentViewSet,
+    InternshipReportsView,
+    InternshipReportExportView
 )
 
 router = DefaultRouter()
@@ -45,11 +52,16 @@ router.register(r'incentives/periods', IncentivePeriodViewSet, basename='incenti
 router.register(r'incentives/division-rates', DivisionRateViewSet, basename='division-rate')
 router.register(r'incentives/level-configs', EmployeeLevelConfigViewSet, basename='employee-level-config')
 router.register(r'incentives/experience-configs', ExperienceLevelConfigViewSet, basename='experience-level-config')
+router.register(r'internship/courses', InternshipCourseViewSet, basename='internship-course')
+router.register(r'internship/fee-structures', InternshipFeeStructureViewSet, basename='internship-fee-structure')
+router.register(r'internship/students', InternshipStudentViewSet, basename='internship-student')
+router.register(r'internship/payments', InternshipFeePaymentViewSet, basename='internship-payment')
 
 urlpatterns = [
     path('auth/login/', CustomAuthToken.as_view(), name='login'),
     path('auth/me/', CurrentUserView.as_view(), name='current-user'),
     path('auth/reset-password/', PasswordResetView.as_view(), name='password-reset'),
+    path('user-privileges/', UserPrivilegeManagementView.as_view(), name='user-privileges'),
     path('employees/fetch/', EmployeeAutoFetchView.as_view(), name='employee-fetch'),
     path('employees/import-excel/', ExcelImportView.as_view(), name='employee-import-excel'),
     path('training/import-excel/', TrainingExcelImportView.as_view(), name='training-import-excel'),
@@ -62,6 +74,8 @@ urlpatterns = [
     path('incentives/deduction/', IncentiveDeductionView.as_view(), name='incentive-deduction'),
     path('incentives/process/', IncentiveProcessActionView.as_view(), name='incentive-process'),
     path('incentives/export-excel/', IncentiveExcelExportView.as_view(), name='incentive-export-excel'),
+    path('internship/reports/', InternshipReportsView.as_view(), name='internship-reports'),
+    path('internship/reports/export-excel/', InternshipReportExportView.as_view(), name='internship-reports-export'),
     path('', include(router.urls)),
 ]
 
