@@ -3711,9 +3711,22 @@ class IncentiveCalculationView(APIView):
         if branch_param:
             emp_qs = emp_qs.filter(branch__name__iexact=branch_param)
         if search_query:
-            s_q = Q(employee_code__icontains=search_query) | Q(name__icontains=search_query) | Q(department__icontains=search_query)
+            s_q = (
+                Q(employee_code__icontains=search_query) |
+                Q(name__icontains=search_query) |
+                Q(department__icontains=search_query) |
+                Q(location__icontains=search_query) |
+                Q(designation__icontains=search_query)
+            )
             if search_query.isdigit():
-                s_q |= Q(employee_code__iexact=search_query.zfill(6))
+                stripped_num = search_query.lstrip('0') or '0'
+                s_q |= (
+                    Q(employee_code__iexact=search_query.zfill(6)) |
+                    Q(employee_code__iexact=search_query.zfill(5)) |
+                    Q(employee_code__iexact=search_query.zfill(4)) |
+                    Q(employee_code__iexact=stripped_num) |
+                    Q(employee_code__icontains=stripped_num)
+                )
             emp_qs = emp_qs.filter(s_q)
 
         # Fetch appraisals matching this period first; only fall back to legacy generic period names
@@ -4039,9 +4052,22 @@ class IncentiveExcelExportView(APIView):
         if loc_param:
             emp_qs = emp_qs.filter(build_exact_location_filter(loc_param))
         if search_query:
-            s_q = Q(employee_code__icontains=search_query) | Q(name__icontains=search_query) | Q(department__icontains=search_query)
+            s_q = (
+                Q(employee_code__icontains=search_query) |
+                Q(name__icontains=search_query) |
+                Q(department__icontains=search_query) |
+                Q(location__icontains=search_query) |
+                Q(designation__icontains=search_query)
+            )
             if search_query.isdigit():
-                s_q |= Q(employee_code__iexact=search_query.zfill(6))
+                stripped_num = search_query.lstrip('0') or '0'
+                s_q |= (
+                    Q(employee_code__iexact=search_query.zfill(6)) |
+                    Q(employee_code__iexact=search_query.zfill(5)) |
+                    Q(employee_code__iexact=search_query.zfill(4)) |
+                    Q(employee_code__iexact=stripped_num) |
+                    Q(employee_code__icontains=stripped_num)
+                )
             emp_qs = emp_qs.filter(s_q)
 
         appraisals_map = {}

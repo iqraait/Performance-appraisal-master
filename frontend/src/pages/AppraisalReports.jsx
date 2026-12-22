@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { 
   Search, 
@@ -155,30 +155,49 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
     if (token) loadDropdownMeta();
   }, [token, selectedBranch]);
 
+  const reportsAbortRef = useRef(null);
+  const reportsReqSeqRef = useRef(0);
+
   const fetchReports = async () => {
+    if (reportsAbortRef.current) {
+      reportsAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    reportsAbortRef.current = controller;
+    const reqId = ++reportsReqSeqRef.current;
+
     setLoading(true);
     try {
       const response = await fetch(`http://${window.location.hostname}:8000/api/appraisals/?${getQueryString()}`, {
-        headers: { 'Authorization': `Token ${token}` }
+        headers: { 'Authorization': `Token ${token}` },
+        signal: controller.signal
       });
+      if (reqId !== reportsReqSeqRef.current) return;
       if (response.ok) {
         const data = await response.json();
-        setReports(Array.isArray(data) ? data : []);
+        if (reqId === reportsReqSeqRef.current) {
+          setReports(Array.isArray(data) ? data : []);
+        }
       } else {
         triggerToast('Failed to load appraisal reports.', 'error');
       }
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
       triggerToast('Connection error fetching reports.', 'error');
     } finally {
-      setLoading(false);
+      if (reqId === reportsReqSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
     setAssCurrentPage(1);
-    if (activeTab === 'assessments') {
+    if (activeTab !== 'assessments') return;
+    const timer = setTimeout(() => {
       fetchReports();
-    }
+    }, search.trim() ? 250 : 0);
+    return () => clearTimeout(timer);
   }, [search, codeFilter, nameFilter, deptFilter, locFilter, desigFilter, periodFilter, ratingFilter, startDate, endDate, statusFilter, selectedBranch, activeTab]);
 
   const handleExportExcel = () => {
@@ -349,9 +368,19 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
     if (token) fetchIncentivePeriodsAndMeta();
   }, [token, selectedBranch]);
 
-  // Fetch incentive calculation records
+  const incAbortRef = useRef(null);
+  const incReqSeqRef = useRef(0);
+
+  // Fetch incentive calculation records (debounced + AbortController to prevent stale search race conditions)
   const fetchIncentiveData = async () => {
     if (!selectedPeriodId) return;
+    if (incAbortRef.current) {
+      incAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    incAbortRef.current = controller;
+    const reqId = ++incReqSeqRef.current;
+
     setIncentiveLoading(true);
     try {
       const query = new URLSearchParams({
@@ -365,25 +394,34 @@ export default function AppraisalReports({ token, user, selectedBranch }) {
         branch: selectedBranch || ''
       });
       const res = await fetch(`http://${window.location.hostname}:8000/api/incentives/calculate/?${query.toString()}`, {
-        headers: { 'Authorization': `Token ${token}` }
+        headers: { 'Authorization': `Token ${token}` },
+        signal: controller.signal
       });
+      if (reqId !== incReqSeqRef.current) return;
       if (res.ok) {
         const data = await res.json();
-        setIncentiveData(data);
+        if (reqId === incReqSeqRef.current) {
+          setIncentiveData(data);
+        }
       } else {
         triggerToast('Failed to load incentive calculation data.', 'error');
       }
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
       triggerToast('Connection error fetching incentive records.', 'error');
     } finally {
-      setIncentiveLoading(false);
+      if (reqId === incReqSeqRef.current) {
+        setIncentiveLoading(false);
+      }
     }
   };
 
   useEffect(() => {
-    if (activeTab === 'incentives' && selectedPeriodId) {
+    if (activeTab !== 'incentives' || !selectedPeriodId) return;
+    const timer = setTimeout(() => {
       fetchIncentiveData();
-    }
+    }, incSearch.trim() ? 250 : 0);
+    return () => clearTimeout(timer);
   }, [activeTab, selectedPeriodId, incDivision, incDepartment, incLocation, incStatus, incEligibility, incSearch, selectedBranch]);
 
   // Reset pagination to first page when incentive filters or period change
