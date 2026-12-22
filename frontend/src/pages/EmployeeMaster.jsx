@@ -106,7 +106,9 @@ export default function EmployeeMaster({ token, user, selectedBranch }) {
       });
       if (res.ok) {
         const data = await res.json();
-        const sorted = Array.isArray(data) ? [...data].sort((a, b) => new Date(b.submitted_date || 0) - new Date(a.submitted_date || 0)) : [];
+        const sorted = Array.isArray(data)
+          ? [...data].sort((a, b) => new Date(b.submitted_date || 0) - new Date(a.submitted_date || 0)).slice(0, 2)
+          : [];
         setEmpAppraisals(sorted);
       }
     } catch (e) {
