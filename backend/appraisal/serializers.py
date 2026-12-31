@@ -970,6 +970,7 @@ def compute_student_fee_summary(student):
     overdue_count = 0
     overdue_amount = 0.0
     next_due_date = None
+    next_due_dt = None
 
     for idx, inst in enumerate(raw_installments):
         title = str(inst.get('title') or f'Installment {idx + 1}').strip()
@@ -994,6 +995,7 @@ def compute_student_fee_summary(student):
 
         if pending_for_inst > 0.01 and next_due_date is None:
             next_due_date = due_dt.isoformat()
+            next_due_dt = due_dt
 
         schedule.append({
             'index': idx + 1,
@@ -1017,6 +1019,10 @@ def compute_student_fee_summary(student):
     else:
         fee_status = 'Pending'
 
+    has_pending_fee = bool(fs and balance_fee > 0.01)
+    days_until_next_due = (next_due_dt - today).days if (has_pending_fee and next_due_dt is not None) else None
+    is_due_soon = bool(has_pending_fee and days_until_next_due is not None and days_until_next_due <= 10)
+
     return {
         'total_fee': total_fee,
         'gross_paid': gross_paid,
@@ -1025,8 +1031,10 @@ def compute_student_fee_summary(student):
         'total_paid': total_paid,
         'balance_fee': balance_fee,
         'fee_status': fee_status,
-        'has_pending_fee': bool(fs and balance_fee > 0.01),
+        'has_pending_fee': has_pending_fee,
         'is_overdue': overdue_count > 0,
+        'is_due_soon': is_due_soon,
+        'days_until_next_due': days_until_next_due,
         'overdue_installments_count': overdue_count,
         'overdue_amount': overdue_amount,
         'pending_cancel_count': pending_cancel_count,

@@ -4708,6 +4708,8 @@ class InternshipStudentViewSet(viewsets.ModelViewSet):
         if fee_status_filter and fee_status_filter != 'all':
             if fee_status_filter == 'pending':
                 data = [d for d in data if d.get('fee_summary', {}).get('has_pending_fee')]
+            elif fee_status_filter == 'due_soon':
+                data = [d for d in data if d.get('fee_summary', {}).get('is_due_soon')]
             elif fee_status_filter == 'overdue':
                 data = [d for d in data if d.get('fee_summary', {}).get('is_overdue')]
             elif fee_status_filter == 'paid':
@@ -4800,12 +4802,24 @@ class InternshipFeePaymentViewSet(viewsets.ModelViewSet):
         if amount_paid <= 0:
             return Response({"error": "Payment amount must be greater than 0."}, status=status.HTTP_400_BAD_REQUEST)
 
-        student = InternshipStudent.objects.select_related('fee_structure').filter(id=student_id).first()
+        student = InternshipStudent.objects.select_related('fee_structure').prefetch_related('payments', 'payments__refunds', 'refunds').filter(id=student_id).first()
         if not student:
             return Response({"error": "Student not found."}, status=status.HTTP_404_NOT_FOUND)
 
         if not student.fee_structure:
             return Response({"error": "Please assign a Fee Structure to this student before collecting fees."}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Enforce overpayment block: allow partial/exact payment up to remaining balance, block any excess
+        fee_summary = compute_student_fee_summary(student)
+        remaining_balance = float(fee_summary.get('balance_fee') or 0.0)
+        if remaining_balance <= 0.01:
+            return Response({
+                "error": "Payment blocked: Full fee is already paid for this student (Remaining Balance: ₹0)."
+            }, status=status.HTTP_400_BAD_REQUEST)
+        if amount_paid > remaining_balance + 0.01:
+            return Response({
+                "error": f"Payment blocked: Amount ₹{amount_paid:,.2f} exceeds remaining balance ₹{remaining_balance:,.2f}. You can only collect ₹{remaining_balance:,.2f} or less."
+            }, status=status.HTTP_400_BAD_REQUEST)
 
         payment_date_raw = request.data.get('payment_date')
         payment_date = datetime.date.today()
@@ -4845,6 +4859,8 @@ class InternshipFeePaymentViewSet(viewsets.ModelViewSet):
             return Response({"error": "This payment is already cancelled."}, status=status.HTTP_400_BAD_REQUEST)
         if payment.cancellation_status == 'Pending':
             return Response({"error": "A cancellation request is already pending approval for this receipt."}, status=status.HTTP_400_BAD_REQUEST)
+        if payment.refunds.filter(status__in=['Approved', 'Pending']).exists():
+            return Response({"error": "Cannot cancel a receipt that already has an approved or pending refund."}, status=status.HTTP_400_BAD_REQUEST)
 
         payment.cancellation_status = 'Pending'
         payment.cancellation_reason = reason
@@ -5031,6 +5047,8 @@ class InternshipReportsView(APIView):
             summary = compute_student_fee_summary(stu)
             if fee_status_filter and fee_status_filter != 'all':
                 if fee_status_filter == 'pending' and not summary['has_pending_fee']:
+                    continue
+                elif fee_status_filter == 'due_soon' and not summary['is_due_soon']:
                     continue
                 elif fee_status_filter == 'overdue' and not summary['is_overdue']:
                     continue

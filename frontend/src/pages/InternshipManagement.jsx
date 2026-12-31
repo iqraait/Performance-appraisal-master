@@ -339,11 +339,11 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
     }
   };
 
-  // Fetch Due Reminder Students (dues-only bell popup)
+  // Fetch Due Reminder Students (ONLY overdue or upcoming due within 10 days)
   const fetchDueReminders = async () => {
     setLoadingDuesReminder(true);
     try {
-      const params = new URLSearchParams({ fee_status: 'pending' });
+      const params = new URLSearchParams({ fee_status: 'due_soon' });
       if (selectedBranch) params.append('branch', selectedBranch);
       const res = await fetch(`${apiBase}/internship/students/?${params.toString()}`, {
         headers: { Authorization: `Token ${token}` }
@@ -765,15 +765,17 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
     }
   };
 
-  // Select student for Fee Collection
+  // Select student for Fee Collection (auto-select next remaining unpaid installment & remaining amount)
   const handleSelectForCollection = (stu) => {
     setSelectedCollectStudent(stu);
-    const nextPending = (stu.fee_summary?.installment_schedule || []).find((i) => i.pending_amount > 0);
+    const remainingInsts = (stu.fee_summary?.installment_schedule || []).filter((i) => Number(i.pending_amount || 0) > 0.01);
+    const nextPending = remainingInsts[0] || null;
+    const remBal = Number(stu.fee_summary?.balance_fee || 0);
     setPayForm({
-      amount_paid: nextPending ? String(nextPending.pending_amount) : String(stu.fee_summary?.balance_fee || ''),
+      amount_paid: remBal > 0.01 ? String(nextPending ? nextPending.pending_amount : remBal) : '',
       payment_date: new Date().toISOString().split('T')[0],
       payment_mode: 'Cash',
-      installment_label: nextPending ? nextPending.title : 'Fee Payment',
+      installment_label: nextPending ? nextPending.title : (remBal > 0.01 ? 'Remaining Balance Fee' : ''),
       reference_number: '',
       remarks: ''
     });
@@ -784,8 +786,17 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
     e.preventDefault();
     if (!selectedCollectStudent) return;
     const amt = Number(payForm.amount_paid || 0);
+    const remBalance = Number(selectedCollectStudent.fee_summary?.balance_fee || 0);
+    if (remBalance <= 0.01) {
+      triggerToast('Payment blocked: Full fee is already paid for this student.', 'error');
+      return;
+    }
     if (amt <= 0) {
       triggerToast('Enter a valid amount greater than 0.', 'error');
+      return;
+    }
+    if (amt > remBalance + 0.01) {
+      triggerToast(`Payment blocked: Amount ${formatINR(amt)} exceeds remaining balance ${formatINR(remBalance)}. You can only collect ${formatINR(remBalance)} or less.`, 'error');
       return;
     }
 
@@ -809,11 +820,13 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
         triggerToast(data.message || 'Fee collected & receipt generated!');
         if (data.student) {
           setSelectedCollectStudent(data.student);
-          const nextP = (data.student.fee_summary?.installment_schedule || []).find((i) => i.pending_amount > 0);
+          const remInsts = (data.student.fee_summary?.installment_schedule || []).filter((i) => Number(i.pending_amount || 0) > 0.01);
+          const nextP = remInsts[0] || null;
+          const nextBal = Number(data.student.fee_summary?.balance_fee || 0);
           setPayForm((prev) => ({
             ...prev,
-            amount_paid: nextP ? String(nextP.pending_amount) : '',
-            installment_label: nextP ? nextP.title : '',
+            amount_paid: nextBal > 0.01 ? String(nextP ? nextP.pending_amount : nextBal) : '',
+            installment_label: nextP ? nextP.title : (nextBal > 0.01 ? 'Remaining Balance Fee' : ''),
             reference_number: '',
             remarks: ''
           }));
@@ -1335,7 +1348,8 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
               <label className="form-label">Fee Status</label>
               <select className="form-control" value={stuFeeStatus} onChange={(e) => setStuFeeStatus(e.target.value)}>
                 <option value="all">All</option>
-                <option value="pending">Pending Fee</option>
+                <option value="due_soon">Due Within 10 Days / Overdue</option>
+                <option value="pending">All Pending Fee</option>
                 <option value="overdue">Overdue Installment</option>
                 <option value="paid">Fully Paid</option>
                 <option value="no_fee">No Fee Assigned</option>
@@ -1716,142 +1730,224 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                     </div>
                   </div>
 
-                  {/* Installment Schedule Table */}
-                  {(fs.installment_schedule || []).length > 0 && (
-                    <div style={{ marginBottom: '18px' }}>
-                      <div style={{ fontSize: '12.5px', fontWeight: '700', color: '#334155', marginBottom: '8px' }}>
-                        Installment Breakdown (Click a pending installment to auto-fill)
+                  {/* Remaining Installments Breakdown (Shows ONLY unpaid / partially paid installments) */}
+                  {(() => {
+                    const allSchedule = fs.installment_schedule || [];
+                    const remainingSchedule = allSchedule.filter((i) => Number(i.pending_amount || 0) > 0.01);
+                    const paidCount = allSchedule.length - remainingSchedule.length;
+                    if (allSchedule.length === 0) return null;
+                    return (
+                      <div style={{ marginBottom: '18px' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', flexWrap: 'wrap', gap: '8px' }}>
+                          <div style={{ fontSize: '12.5px', fontWeight: '700', color: '#334155' }}>
+                            Remaining Installments Due ({remainingSchedule.length})
+                            {remainingSchedule.length > 0 && <span style={{ fontWeight: '500', color: '#64748b' }}> — Click a row to auto-fill</span>}
+                          </div>
+                          {paidCount > 0 && (
+                            <span style={{ fontSize: '11px', fontWeight: '700', color: '#065f46', backgroundColor: '#ecfdf5', border: '1px solid #a7f3d0', padding: '2px 8px', borderRadius: '10px' }}>
+                              ✓ {paidCount} Installment{paidCount > 1 ? 's' : ''} Already Paid
+                            </span>
+                          )}
+                        </div>
+                        {remainingSchedule.length === 0 ? (
+                          <div style={{ padding: '12px 14px', borderRadius: '8px', backgroundColor: '#ecfdf5', border: '1px solid #a7f3d0', color: '#065f46', fontSize: '12.5px', fontWeight: '700' }}>
+                            ✓ All installments have been paid in full.
+                          </div>
+                        ) : (
+                          <div className="table-container">
+                            <table className="data-table" style={{ fontSize: '12.5px' }}>
+                              <thead>
+                                <tr>
+                                  <th>Remaining Installment</th>
+                                  <th>Due Date</th>
+                                  <th style={{ textAlign: 'right' }}>Installment Amt</th>
+                                  <th style={{ textAlign: 'right' }}>Paid</th>
+                                  <th style={{ textAlign: 'right' }}>Remaining Due</th>
+                                  <th>Status</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {remainingSchedule.map((inst) => (
+                                  <tr
+                                    key={inst.index}
+                                    onClick={() => {
+                                      setPayForm((p) => ({ ...p, amount_paid: String(inst.pending_amount), installment_label: inst.title }));
+                                    }}
+                                    style={{
+                                      cursor: 'pointer',
+                                      backgroundColor: inst.status === 'Overdue' ? '#fee2e2' : (payForm.installment_label === inst.title ? '#eff6ff' : undefined)
+                                    }}
+                                  >
+                                    <td style={{ fontWeight: '700' }}>{inst.title}</td>
+                                    <td style={{ whiteSpace: 'nowrap' }}>{inst.due_date}</td>
+                                    <td style={{ textAlign: 'right' }}>{formatINR(inst.amount)}</td>
+                                    <td style={{ textAlign: 'right', color: '#166534' }}>{formatINR(inst.paid_amount)}</td>
+                                    <td style={{ textAlign: 'right', fontWeight: '800', color: '#991b1b' }}>{formatINR(inst.pending_amount)}</td>
+                                    <td>
+                                      <span style={{
+                                        padding: '2px 8px',
+                                        borderRadius: '10px',
+                                        fontSize: '10.5px',
+                                        fontWeight: '700',
+                                        backgroundColor: inst.status === 'Overdue' ? '#991b1b' : '#92400e',
+                                        color: '#ffffff'
+                                      }}>
+                                        {inst.status}
+                                      </span>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
                       </div>
-                      <div className="table-container">
-                        <table className="data-table" style={{ fontSize: '12.5px' }}>
-                          <thead>
-                            <tr>
-                              <th>Installment</th>
-                              <th>Due Date</th>
-                              <th style={{ textAlign: 'right' }}>Amount</th>
-                              <th style={{ textAlign: 'right' }}>Paid</th>
-                              <th style={{ textAlign: 'right' }}>Pending</th>
-                              <th>Status</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {fs.installment_schedule.map((inst) => (
-                              <tr
-                                key={inst.index}
-                                onClick={() => {
-                                  if (inst.pending_amount > 0) {
-                                    setPayForm((p) => ({ ...p, amount_paid: String(inst.pending_amount), installment_label: inst.title }));
-                                  }
-                                }}
-                                style={{ cursor: inst.pending_amount > 0 ? 'pointer' : 'default', backgroundColor: inst.status === 'Overdue' ? '#fff5f5' : undefined }}
-                              >
-                                <td style={{ fontWeight: '600' }}>{inst.title}</td>
-                                <td>{inst.due_date}</td>
-                                <td style={{ textAlign: 'right' }}>{formatINR(inst.amount)}</td>
-                                <td style={{ textAlign: 'right', color: '#166534' }}>{formatINR(inst.paid_amount)}</td>
-                                <td style={{ textAlign: 'right', fontWeight: '700', color: inst.pending_amount > 0 ? '#dc2626' : '#166534' }}>{formatINR(inst.pending_amount)}</td>
-                                <td>
-                                  <span style={{
-                                    padding: '2px 7px',
-                                    borderRadius: '10px',
-                                    fontSize: '10.5px',
-                                    fontWeight: '700',
-                                    backgroundColor: inst.status === 'Paid' ? '#ecfdf5' : (inst.status === 'Overdue' ? '#fef2f2' : '#fffbeb'),
-                                    color: inst.status === 'Paid' ? '#047857' : (inst.status === 'Overdue' ? '#dc2626' : '#b45309')
-                                  }}>
-                                    {inst.status}
-                                  </span>
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                  )}
+                    );
+                  })()}
 
                   {/* Collect Fee Form */}
                   {!stu.fee_structure ? (
                     <div style={{ padding: '14px', backgroundColor: '#fffbeb', border: '1px solid #fde68a', borderRadius: '8px', color: '#92400e', fontSize: '13px' }}>
                       No Fee Structure is assigned to this student yet. Open the student profile or edit the student to assign a fee structure first.
                     </div>
-                  ) : (
-                    <form onSubmit={handleCollectFeeSubmit} style={{ backgroundColor: '#f8fafc', padding: '16px', borderRadius: '10px', border: '1px solid #e2e8f0', marginBottom: '20px' }}>
-                      <h4 style={{ margin: '0 0 12px', fontSize: '14px', fontWeight: '700', color: '#0f172a', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <Receipt size={15} color="#166534" /> <span>Collect Payment &amp; Generate Receipt</span>
-                      </h4>
-                      <div className="grid-cols-2" style={{ gap: '12px' }}>
-                        <div className="form-group" style={{ marginBottom: '10px' }}>
-                          <label className="form-label">Amount to Collect (₹) *</label>
-                          <input
-                            type="number"
-                            step="0.01"
-                            min="1"
-                            className="form-control"
-                            value={payForm.amount_paid}
-                            onChange={(e) => setPayForm({ ...payForm, amount_paid: e.target.value })}
-                            required
-                          />
+                  ) : Number(fs.balance_fee || 0) <= 0.01 ? (
+                    <div style={{ padding: '16px', backgroundColor: '#ecfdf5', border: '2px solid #065f46', borderRadius: '10px', color: '#065f46', fontSize: '13.5px', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '20px' }}>
+                      <CheckCircle2 size={20} />
+                      <span>Full Fee Paid (Remaining Balance: ₹0). No additional payment can be collected for this student.</span>
+                    </div>
+                  ) : (() => {
+                    const remainingInsts = (fs.installment_schedule || []).filter((i) => Number(i.pending_amount || 0) > 0.01);
+                    const enteredAmt = Number(payForm.amount_paid || 0);
+                    const remBalance = Number(fs.balance_fee || 0);
+                    const isOverpaying = enteredAmt > remBalance + 0.01;
+                    return (
+                      <form onSubmit={handleCollectFeeSubmit} style={{ backgroundColor: '#f8fafc', padding: '16px', borderRadius: '10px', border: '1px solid #e2e8f0', marginBottom: '20px' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
+                          <h4 style={{ margin: 0, fontSize: '14px', fontWeight: '700', color: '#0f172a', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                            <Receipt size={15} color="#166534" /> <span>Collect Payment &amp; Generate Receipt</span>
+                          </h4>
+                          <span style={{ fontSize: '12px', fontWeight: '700', color: '#991b1b', backgroundColor: '#fee2e2', padding: '3px 10px', borderRadius: '8px', border: '1px solid #fca5a5' }}>
+                            Max Collectible Balance: {formatINR(remBalance)}
+                          </span>
                         </div>
-                        <div className="form-group" style={{ marginBottom: '10px' }}>
-                          <label className="form-label">Payment Mode *</label>
-                          <select className="form-control" value={payForm.payment_mode} onChange={(e) => setPayForm({ ...payForm, payment_mode: e.target.value })}>
-                            <option value="Cash">Cash</option>
-                            <option value="UPI">UPI</option>
-                            <option value="Card">Card</option>
-                            <option value="Bank Transfer">Bank Transfer</option>
-                            <option value="Cheque">Cheque</option>
-                          </select>
+                        <div className="grid-cols-2" style={{ gap: '12px' }}>
+                          <div className="form-group" style={{ marginBottom: '10px' }}>
+                            <label className="form-label">Amount to Collect (₹) * <span style={{ fontWeight: '500', color: '#64748b' }}>(Max {formatINR(remBalance)})</span></label>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="1"
+                              max={remBalance}
+                              className="form-control"
+                              style={isOverpaying ? { borderColor: '#991b1b', backgroundColor: '#fef2f2', color: '#991b1b', fontWeight: '700' } : undefined}
+                              value={payForm.amount_paid}
+                              onChange={(e) => setPayForm({ ...payForm, amount_paid: e.target.value })}
+                              required
+                            />
+                            {isOverpaying && (
+                              <div style={{ marginTop: '6px', padding: '7px 10px', borderRadius: '6px', backgroundColor: '#fee2e2', border: '1.5px solid #991b1b', color: '#7f1d1d', fontSize: '12px', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                                <span>Payment blocked: Entered amount exceeds remaining balance ({formatINR(remBalance)}). You can collect {formatINR(remBalance)} or less.</span>
+                              </div>
+                            )}
+                          </div>
+                          <div className="form-group" style={{ marginBottom: '10px' }}>
+                            <label className="form-label">Payment Mode *</label>
+                            <select className="form-control" value={payForm.payment_mode} onChange={(e) => setPayForm({ ...payForm, payment_mode: e.target.value })}>
+                              <option value="Cash">Cash</option>
+                              <option value="UPI">UPI</option>
+                              <option value="Card">Card</option>
+                              <option value="Bank Transfer">Bank Transfer</option>
+                              <option value="Cheque">Cheque</option>
+                            </select>
+                          </div>
+                          <div className="form-group" style={{ marginBottom: '10px' }}>
+                            <label className="form-label">Remaining Installment / Particulars</label>
+                            {remainingInsts.length > 0 ? (
+                              <select
+                                className="form-control"
+                                value={payForm.installment_label}
+                                onChange={(e) => {
+                                  const sel = e.target.value;
+                                  const matched = remainingInsts.find((i) => i.title === sel);
+                                  setPayForm({
+                                    ...payForm,
+                                    installment_label: sel,
+                                    amount_paid: matched ? String(matched.pending_amount) : String(remBalance)
+                                  });
+                                }}
+                              >
+                                {remainingInsts.map((inst) => (
+                                  <option key={inst.index} value={inst.title}>
+                                    {inst.title} — Remaining {formatINR(inst.pending_amount)} (Due {inst.due_date})
+                                  </option>
+                                ))}
+                                {remainingInsts.length > 1 && (
+                                  <option value="Full Remaining Balance">
+                                    Full Remaining Balance — {formatINR(remBalance)}
+                                  </option>
+                                )}
+                              </select>
+                            ) : (
+                              <input
+                                type="text"
+                                className="form-control"
+                                placeholder="e.g. Remaining Fee"
+                                value={payForm.installment_label}
+                                onChange={(e) => setPayForm({ ...payForm, installment_label: e.target.value })}
+                              />
+                            )}
+                          </div>
+                          <div className="form-group" style={{ marginBottom: '10px' }}>
+                            <label className="form-label">Payment Date</label>
+                            <input
+                              type="date"
+                              className="form-control"
+                              value={payForm.payment_date}
+                              onChange={(e) => setPayForm({ ...payForm, payment_date: e.target.value })}
+                              required
+                            />
+                          </div>
+                          <div className="form-group" style={{ marginBottom: '10px' }}>
+                            <label className="form-label">Reference / Transaction No (Optional)</label>
+                            <input
+                              type="text"
+                              className="form-control"
+                              placeholder="UPI / UTR / Cheque No."
+                              value={payForm.reference_number}
+                              onChange={(e) => setPayForm({ ...payForm, reference_number: e.target.value })}
+                            />
+                          </div>
+                          <div className="form-group" style={{ marginBottom: '10px' }}>
+                            <label className="form-label">Remarks</label>
+                            <input
+                              type="text"
+                              className="form-control"
+                              placeholder="Optional notes"
+                              value={payForm.remarks}
+                              onChange={(e) => setPayForm({ ...payForm, remarks: e.target.value })}
+                            />
+                          </div>
                         </div>
-                        <div className="form-group" style={{ marginBottom: '10px' }}>
-                          <label className="form-label">Installment / Particulars</label>
-                          <input
-                            type="text"
-                            className="form-control"
-                            placeholder="e.g. 1st Installment"
-                            value={payForm.installment_label}
-                            onChange={(e) => setPayForm({ ...payForm, installment_label: e.target.value })}
-                          />
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '8px' }}>
+                          <button
+                            type="submit"
+                            className="btn btn-primary"
+                            disabled={collectingFee || isOverpaying || enteredAmt <= 0}
+                            style={{
+                              backgroundColor: isOverpaying ? '#991b1b' : '#166534',
+                              borderColor: isOverpaying ? '#991b1b' : '#166534',
+                              opacity: (collectingFee || isOverpaying || enteredAmt <= 0) ? 0.6 : 1,
+                              cursor: (collectingFee || isOverpaying || enteredAmt <= 0) ? 'not-allowed' : 'pointer'
+                            }}
+                          >
+                            <Receipt size={15} />
+                            <span>{collectingFee ? 'Generating Receipt...' : (isOverpaying ? 'Blocked: Exceeds Balance' : 'Collect Fee & Generate Receipt')}</span>
+                          </button>
                         </div>
-                        <div className="form-group" style={{ marginBottom: '10px' }}>
-                          <label className="form-label">Payment Date</label>
-                          <input
-                            type="date"
-                            className="form-control"
-                            value={payForm.payment_date}
-                            onChange={(e) => setPayForm({ ...payForm, payment_date: e.target.value })}
-                            required
-                          />
-                        </div>
-                        <div className="form-group" style={{ marginBottom: '10px' }}>
-                          <label className="form-label">Reference / Transaction No (Optional)</label>
-                          <input
-                            type="text"
-                            className="form-control"
-                            placeholder="UPI / UTR / Cheque No."
-                            value={payForm.reference_number}
-                            onChange={(e) => setPayForm({ ...payForm, reference_number: e.target.value })}
-                          />
-                        </div>
-                        <div className="form-group" style={{ marginBottom: '10px' }}>
-                          <label className="form-label">Remarks</label>
-                          <input
-                            type="text"
-                            className="form-control"
-                            placeholder="Optional notes"
-                            value={payForm.remarks}
-                            onChange={(e) => setPayForm({ ...payForm, remarks: e.target.value })}
-                          />
-                        </div>
-                      </div>
-                      <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '8px' }}>
-                        <button type="submit" className="btn btn-primary" disabled={collectingFee} style={{ backgroundColor: '#166534', borderColor: '#166534' }}>
-                          <Receipt size={15} />
-                          <span>{collectingFee ? 'Generating Receipt...' : 'Collect Fee & Generate Receipt'}</span>
-                        </button>
-                      </div>
-                    </form>
-                  )}
+                      </form>
+                    );
+                  })()}
 
                   {/* Student's Past Receipts */}
                   {(stu.payments || []).length > 0 && (
@@ -1875,7 +1971,8 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                           <tbody>
                             {stu.payments.map((p) => {
                               const isCancelled = p.cancellation_status === 'Approved';
-                              const canCancel = p.cancellation_status === 'None' || p.cancellation_status === 'Rejected';
+                              const hasAnyRefund = Number(p.approved_refunded_amount || 0) > 0 || Number(p.pending_refund_amount || 0) > 0;
+                              const canCancel = (p.cancellation_status === 'None' || p.cancellation_status === 'Rejected') && !hasAnyRefund;
                               const canRefund = !isCancelled && Number(p.refundable_amount || 0) > 0;
                               return (
                                 <tr key={p.id} style={{ backgroundColor: isCancelled ? '#fef2f2' : undefined, opacity: isCancelled ? 0.85 : 1 }}>
@@ -2103,7 +2200,8 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                   <label className="form-label">Fee Status</label>
                   <select className="form-control" value={repFeeStatus} onChange={(e) => setRepFeeStatus(e.target.value)}>
                     <option value="all">All</option>
-                    <option value="pending">Pending Fee</option>
+                    <option value="due_soon">Due Within 10 Days / Overdue</option>
+                    <option value="pending">All Pending Fee</option>
                     <option value="overdue">Overdue</option>
                     <option value="paid">Paid</option>
                   </select>
@@ -2214,7 +2312,8 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                             <tbody>
                               {slice.map((r) => {
                                 const isCancelled = r.cancellation_status === 'Approved';
-                                const canCancel = r.cancellation_status === 'None' || r.cancellation_status === 'Rejected';
+                                const hasAnyRefund = Number(r.approved_refunded_amount || 0) > 0 || Number(r.pending_refund_amount || 0) > 0;
+                                const canCancel = (r.cancellation_status === 'None' || r.cancellation_status === 'Rejected') && !hasAnyRefund;
                                 const canRefund = !isCancelled && Number(r.refundable_amount || 0) > 0;
                                 return (
                                   <tr key={r.id} style={{ backgroundColor: isCancelled ? '#fef2f2' : undefined }}>
@@ -3050,7 +3149,8 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                     <tbody>
                       {profileStudent.payments.map((p) => {
                         const isCancelled = p.cancellation_status === 'Approved';
-                        const canCancel = p.cancellation_status === 'None' || p.cancellation_status === 'Rejected';
+                        const hasAnyRefund = Number(p.approved_refunded_amount || 0) > 0 || Number(p.pending_refund_amount || 0) > 0;
+                        const canCancel = (p.cancellation_status === 'None' || p.cancellation_status === 'Rejected') && !hasAnyRefund;
                         const canRefund = !isCancelled && Number(p.refundable_amount || 0) > 0;
                         return (
                           <tr key={p.id} style={{ backgroundColor: isCancelled ? '#fef2f2' : undefined }}>
@@ -3352,7 +3452,7 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                     Fee Dues Reminder ({dueReminderStudents.length} Student{dueReminderStudents.length === 1 ? '' : 's'})
                   </h2>
                   <div style={{ fontSize: '12px', color: '#64748b' }}>
-                    Showing ONLY students with pending or overdue internship fees
+                    Showing ONLY students whose next fee payment is overdue or due within the next 10 days
                   </div>
                 </div>
               </div>
@@ -3366,8 +3466,8 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
             ) : dueReminderStudents.length === 0 ? (
               <div style={{ textAlign: 'center', padding: '40px', color: '#065f46' }}>
                 <CheckCircle2 size={36} style={{ marginBottom: '8px' }} />
-                <div style={{ fontWeight: '700', fontSize: '15px' }}>All Assigned Fees Are Paid!</div>
-                <div style={{ fontSize: '12.5px', color: '#64748b', marginTop: '4px' }}>There are currently no students with pending or overdue fees.</div>
+                <div style={{ fontWeight: '700', fontSize: '15px' }}>No Immediate Fee Dues (Next 10 Days)</div>
+                <div style={{ fontSize: '12.5px', color: '#64748b', marginTop: '4px' }}>No students have overdue fees or upcoming installments due within the next 10 days.</div>
               </div>
             ) : (
               <div className="table-container" style={{ maxHeight: '460px', overflowY: 'auto' }}>
@@ -3385,6 +3485,10 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                   <tbody>
                     {dueReminderStudents.map((stu) => {
                       const fs = stu.fee_summary || {};
+                      const dLeft = fs.days_until_next_due;
+                      const dueCountdown = dLeft == null
+                        ? ''
+                        : (dLeft < 0 ? `Overdue by ${Math.abs(dLeft)}d` : (dLeft === 0 ? 'Due Today' : `Due in ${dLeft}d`));
                       return (
                         <tr key={stu.id} style={{ backgroundColor: fs.is_overdue ? '#fee2e2' : '#fef3c7', borderLeft: fs.is_overdue ? '4px solid #991b1b' : '4px solid #b45309' }}>
                           <td>
@@ -3396,7 +3500,21 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                             <div style={{ fontSize: '11px', color: '#475569' }}>{stu.fee_structure_name} ({formatINR(fs.total_fee)})</div>
                           </td>
                           <td style={{ fontWeight: '700', color: fs.is_overdue ? '#991b1b' : '#92400e', whiteSpace: 'nowrap' }}>
-                            {fs.next_due_date || '-'}
+                            <div>{fs.next_due_date || '-'}</div>
+                            {dueCountdown && (
+                              <span style={{
+                                display: 'inline-block',
+                                marginTop: '2px',
+                                fontSize: '10.5px',
+                                fontWeight: '800',
+                                padding: '1px 6px',
+                                borderRadius: '6px',
+                                backgroundColor: fs.is_overdue ? '#991b1b' : '#92400e',
+                                color: '#ffffff'
+                              }}>
+                                {dueCountdown}
+                              </span>
+                            )}
                           </td>
                           <td style={{ textAlign: 'right', fontWeight: '800', color: '#991b1b', whiteSpace: 'nowrap' }}>
                             {formatINR(fs.balance_fee)}
@@ -3445,12 +3563,12 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                   type="button"
                   className="btn btn-secondary btn-sm"
                   onClick={() => {
-                    setStuFeeStatus('pending');
+                    setStuFeeStatus('due_soon');
                     setIsDuesReminderOpen(false);
                     handleTabSwitch('students');
                   }}
                 >
-                  Filter Main Table to Due Students Only
+                  Filter Main Table to Due Within 10 Days
                 </button>
               ) : <div />}
               <button type="button" className="btn btn-primary btn-sm" onClick={() => setIsDuesReminderOpen(false)}>Close</button>
