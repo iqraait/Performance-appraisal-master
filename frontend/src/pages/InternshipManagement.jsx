@@ -25,12 +25,30 @@ import {
   CreditCard,
   IndianRupee,
   RefreshCw,
-  Bell
+  Bell,
+  ShieldCheck,
+  XCircle,
+  RotateCcw,
+  Upload
 } from 'lucide-react';
 import PaginationBar from '../components/PaginationBar';
 import { hasPageAccess } from '../utils/privileges';
 
 const formatINR = (val) => `₹${Number(val || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+
+const resolveMediaUrl = (url) => {
+  if (!url) return '';
+  if (url.startsWith('http://') || url.startsWith('https://')) return url;
+  const isDev = window.location.port === '5173' || window.location.port === '5174';
+  return isDev ? `http://${window.location.hostname}:8000${url}` : url;
+};
+
+const formatFeeStructureOption = (fs) => {
+  if (!fs) return '';
+  const dur = fs.duration ? ` (${fs.duration})` : '';
+  const instCount = (fs.installments || []).length || 1;
+  return `${fs.name}${dur} — ${formatINR(fs.total_fee)} (${instCount} inst.)`;
+};
 
 export default function InternshipManagement({ token, user, selectedBranch }) {
   const location = useLocation();
@@ -40,6 +58,9 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
   const canFeeStructures = hasPageAccess(user, 'internship_fee_structures');
   const canFeeCollection = hasPageAccess(user, 'internship_fee_collection');
   const canReports = hasPageAccess(user, 'internship_reports');
+  const canCancelApprove = hasPageAccess(user, 'internship_cancel_approve');
+  const canRefundApprove = hasPageAccess(user, 'internship_refund_approve');
+  const canAnyApproval = canCancelApprove || canRefundApprove;
 
   const availableTabs = useMemo(() => {
     const t = [];
@@ -47,8 +68,9 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
     if (canFeeStructures) t.push({ key: 'fee-structures', label: 'Fee Structures', icon: CreditCard });
     if (canFeeCollection) t.push({ key: 'fee-collection', label: 'Fee Collection', icon: Wallet });
     if (canReports) t.push({ key: 'reports', label: 'Reports & Revenue', icon: BarChart3 });
+    if (canAnyApproval) t.push({ key: 'approvals', label: 'Cancel / Refund Approvals', icon: ShieldCheck });
     return t;
-  }, [canStudents, canFeeStructures, canFeeCollection, canReports]);
+  }, [canStudents, canFeeStructures, canFeeCollection, canReports, canAnyApproval]);
 
   const queryParams = new URLSearchParams(location.search);
   const urlTab = queryParams.get('tab');
@@ -117,6 +139,38 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
     remarks: ''
   });
   const [savingStudent, setSavingStudent] = useState(false);
+  const [studentPhotoFile, setStudentPhotoFile] = useState(null);
+  const [studentPhotoPreview, setStudentPhotoPreview] = useState('');
+  const [uploadingProfilePhoto, setUploadingProfilePhoto] = useState(false);
+
+  // Bell Dues Reminder Modal State
+  const [isDuesReminderOpen, setIsDuesReminderOpen] = useState(false);
+  const [dueReminderStudents, setDueReminderStudents] = useState([]);
+  const [loadingDuesReminder, setLoadingDuesReminder] = useState(false);
+
+  // Cancel Payment Request Modal State
+  const [cancelTargetReceipt, setCancelTargetReceipt] = useState(null);
+  const [cancelReason, setCancelReason] = useState('');
+  const [submittingCancel, setSubmittingCancel] = useState(false);
+
+  // Refund Request Modal State
+  const [refundTargetReceipt, setRefundTargetReceipt] = useState(null);
+  const [refundForm, setRefundForm] = useState({
+    refund_amount: '',
+    refund_mode: 'Cash',
+    refund_date: new Date().toISOString().split('T')[0],
+    reason: ''
+  });
+  const [submittingRefund, setSubmittingRefund] = useState(false);
+
+  // Cancel / Refund Approvals Tab State
+  const [cancelRequests, setCancelRequests] = useState([]);
+  const [refundRequests, setRefundRequests] = useState([]);
+  const [loadingApprovals, setLoadingApprovals] = useState(false);
+  const [approvalFilter, setApprovalFilter] = useState('Pending'); // 'Pending' | 'all'
+  const [reviewModal, setReviewModal] = useState(null); // { type: 'cancel' | 'refund', action: 'approve' | 'reject', item }
+  const [reviewRemarks, setReviewRemarks] = useState('');
+  const [submittingReview, setSubmittingReview] = useState(false);
 
   // Quick Add Course Modal
   const [isCourseModalOpen, setIsCourseModalOpen] = useState(false);
@@ -131,6 +185,7 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
 
   // Fee Structure Modal
   const [isFsModalOpen, setIsFsModalOpen] = useState(false);
+  const [creatingFsForStudentModal, setCreatingFsForStudentModal] = useState(false);
   const [editingFsId, setEditingFsId] = useState(null);
   const [fsForm, setFsForm] = useState({
     name: '',
@@ -284,9 +339,75 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
     }
   };
 
+  // Fetch Due Reminder Students (dues-only bell popup)
+  const fetchDueReminders = async () => {
+    setLoadingDuesReminder(true);
+    try {
+      const params = new URLSearchParams({ fee_status: 'pending' });
+      if (selectedBranch) params.append('branch', selectedBranch);
+      const res = await fetch(`${apiBase}/internship/students/?${params.toString()}`, {
+        headers: { Authorization: `Token ${token}` }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const list = Array.isArray(data) ? data : [];
+        // Sort overdue first, then earliest next_due_date
+        list.sort((a, b) => {
+          const ao = a.fee_summary?.is_overdue ? 1 : 0;
+          const bo = b.fee_summary?.is_overdue ? 1 : 0;
+          if (ao !== bo) return bo - ao;
+          const ad = a.fee_summary?.next_due_date || '9999-12-31';
+          const bd = b.fee_summary?.next_due_date || '9999-12-31';
+          return ad.localeCompare(bd);
+        });
+        setDueReminderStudents(list);
+      }
+    } catch (e) {
+      console.error('Failed loading due reminders', e);
+    } finally {
+      setLoadingDuesReminder(false);
+    }
+  };
+
+  // Fetch Pending / All Cancel & Refund Requests
+  const fetchApprovals = async () => {
+    if (!canAnyApproval) return;
+    setLoadingApprovals(true);
+    try {
+      const cancelUrl = `${apiBase}/internship/payments/?cancellation_status=any_request`;
+      const refundUrl = `${apiBase}/internship/refunds/`;
+      const [cRes, rRes] = await Promise.all([
+        canCancelApprove ? fetch(cancelUrl, { headers: { Authorization: `Token ${token}` } }) : Promise.resolve(null),
+        canRefundApprove ? fetch(refundUrl, { headers: { Authorization: `Token ${token}` } }) : Promise.resolve(null)
+      ]);
+      if (cRes && cRes.ok) {
+        const cData = await cRes.json();
+        setCancelRequests(Array.isArray(cData) ? cData : []);
+      }
+      if (rRes && rRes.ok) {
+        const rData = await rRes.json();
+        setRefundRequests(Array.isArray(rData) ? rData : []);
+      }
+    } catch (e) {
+      console.error('Failed loading approval requests', e);
+    } finally {
+      setLoadingApprovals(false);
+    }
+  };
+
+  const pendingApprovalsTotal = useMemo(() => {
+    const pc = canCancelApprove ? cancelRequests.filter((c) => c.cancellation_status === 'Pending').length : 0;
+    const pr = canRefundApprove ? refundRequests.filter((r) => r.status === 'Pending').length : 0;
+    return pc + pr;
+  }, [cancelRequests, refundRequests, canCancelApprove, canRefundApprove]);
+
   useEffect(() => {
-    if (token) fetchMetaAndStructures();
-  }, [token, selectedBranch]);
+    if (token) {
+      fetchMetaAndStructures();
+      fetchDueReminders();
+      if (canAnyApproval) fetchApprovals();
+    }
+  }, [token, selectedBranch, canAnyApproval]);
 
   useEffect(() => {
     if (!token) return;
@@ -295,6 +416,8 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
       fetchStudents();
     } else if (activeTab === 'fee-collection') {
       fetchStudents({ fee_status: collectFilterStatus === 'all' ? '' : collectFilterStatus, search: collectSearch.trim() });
+    } else if (activeTab === 'approvals' && canAnyApproval) {
+      fetchApprovals();
     }
   }, [token, activeTab, stuSearch, stuCourse, stuCollege, stuDojFrom, stuDojTo, stuFeeStructure, stuDuration, stuPhoto, stuFeeStatus, collectFilterStatus, collectSearch, selectedBranch]);
 
@@ -307,8 +430,10 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
 
   // Open Register / Edit Student Modal
   const openRegisterModal = (stu = null) => {
+    setStudentPhotoFile(null);
     if (stu) {
       setEditingStudentId(stu.id);
+      setStudentPhotoPreview(stu.photo_url ? resolveMediaUrl(stu.photo_url) : '');
       setStudentForm({
         student_name: stu.student_name || '',
         mobile: stu.mobile || '',
@@ -323,6 +448,7 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
       });
     } else {
       setEditingStudentId(null);
+      setStudentPhotoPreview('');
       setStudentForm({
         student_name: '',
         mobile: '',
@@ -339,31 +465,70 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
     setIsStudentModalOpen(true);
   };
 
+  const handleStudentPhotoChange = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setStudentPhotoFile(file);
+    setStudentPhotoPreview(URL.createObjectURL(file));
+    setStudentForm((prev) => ({ ...prev, has_photo: true }));
+  };
+
   const handleSaveStudent = async (e) => {
     e.preventDefault();
     setSavingStudent(true);
     try {
-      const payload = {
-        ...studentForm,
-        fee_structure: studentForm.fee_structure ? Number(studentForm.fee_structure) : null,
-        branch: selectedBranch || null
-      };
       const url = editingStudentId
         ? `${apiBase}/internship/students/${editingStudentId}/`
         : `${apiBase}/internship/students/`;
       const method = editingStudentId ? 'PATCH' : 'POST';
 
-      const res = await fetch(url, {
-        method,
-        headers: { 'Content-Type': 'application/json', Authorization: `Token ${token}` },
-        body: JSON.stringify(payload)
-      });
+      let res;
+      if (studentPhotoFile) {
+        const fd = new FormData();
+        fd.append('student_name', studentForm.student_name);
+        fd.append('mobile', studentForm.mobile);
+        fd.append('course_name', studentForm.course_name);
+        fd.append('college_name', studentForm.college_name);
+        fd.append('date_of_joining', studentForm.date_of_joining);
+        fd.append('duration', studentForm.duration);
+        fd.append('has_photo', 'true');
+        fd.append('status', studentForm.status || 'Active');
+        fd.append('remarks', studentForm.remarks || '');
+        if (studentForm.fee_structure) {
+          fd.append('fee_structure', String(studentForm.fee_structure));
+        } else if (editingStudentId) {
+          fd.append('fee_structure', '');
+        }
+        if (selectedBranch) {
+          fd.append('branch', selectedBranch);
+        }
+        fd.append('photo', studentPhotoFile);
+
+        res = await fetch(url, {
+          method,
+          headers: { Authorization: `Token ${token}` },
+          body: fd
+        });
+      } else {
+        const payload = {
+          ...studentForm,
+          fee_structure: studentForm.fee_structure ? Number(studentForm.fee_structure) : null,
+          branch: selectedBranch || null
+        };
+        res = await fetch(url, {
+          method,
+          headers: { 'Content-Type': 'application/json', Authorization: `Token ${token}` },
+          body: JSON.stringify(payload)
+        });
+      }
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
         triggerToast(editingStudentId ? 'Student profile updated!' : `Student registered (${data.registration_no || ''})!`);
         setIsStudentModalOpen(false);
+        setStudentPhotoFile(null);
         fetchStudents();
         fetchMetaAndStructures();
+        fetchDueReminders();
       } else {
         const msg = Object.entries(data).map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : v}`).join(' | ');
         triggerToast(msg || 'Failed to save student.', 'error');
@@ -372,6 +537,36 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
       triggerToast('Network error saving student.', 'error');
     } finally {
       setSavingStudent(false);
+    }
+  };
+
+  // Upload/Replace student photo directly from Student Profile Modal
+  const handleProfilePhotoUpload = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file || !profileStudent) return;
+    setUploadingProfilePhoto(true);
+    try {
+      const fd = new FormData();
+      fd.append('photo', file);
+      fd.append('has_photo', 'true');
+      const res = await fetch(`${apiBase}/internship/students/${profileStudent.id}/`, {
+        method: 'PATCH',
+        headers: { Authorization: `Token ${token}` },
+        body: fd
+      });
+      if (res.ok) {
+        const updated = await res.json();
+        setProfileStudent(updated);
+        triggerToast('Student photo saved to profile!');
+        fetchStudents();
+      } else {
+        triggerToast('Failed to upload student photo.', 'error');
+      }
+    } catch (err) {
+      triggerToast('Network error uploading photo.', 'error');
+    } finally {
+      setUploadingProfilePhoto(false);
+      e.target.value = '';
     }
   };
 
@@ -386,6 +581,7 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
         triggerToast('Student removed successfully.');
         if (profileStudent?.id === stu.id) setProfileStudent(null);
         fetchStudents();
+        fetchDueReminders();
       }
     } catch (e) {
       triggerToast('Failed to delete student.', 'error');
@@ -445,6 +641,7 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
         setProfileStudent(updated);
         triggerToast('Fee structure assigned to student!');
         fetchStudents();
+        fetchDueReminders();
         if (updated.fee_summary?.has_pending_fee) {
           setShowPendingFeePopup(true);
         }
@@ -459,7 +656,8 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
   };
 
   // Fee Structure Modal Handlers
-  const openFsModal = (fs = null) => {
+  const openFsModal = (fs = null, fromStudentModal = false) => {
+    setCreatingFsForStudentModal(Boolean(fromStudentModal));
     if (fs) {
       setEditingFsId(fs.id);
       setFsForm({
@@ -476,8 +674,8 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
       setEditingFsId(null);
       setFsForm({
         name: '',
-        course_name: '',
-        duration: '3 Months',
+        course_name: fromStudentModal ? (studentForm.course_name || '') : '',
+        duration: fromStudentModal ? (studentForm.duration || '3 Months') : '3 Months',
         total_fee: '',
         description: '',
         installments: [
@@ -528,9 +726,18 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
         body: JSON.stringify(payload)
       });
       if (res.ok) {
+        const savedFs = await res.json().catch(() => null);
         triggerToast(editingFsId ? 'Fee Structure updated!' : 'Fee Structure created!');
         setIsFsModalOpen(false);
-        fetchMetaAndStructures();
+        await fetchMetaAndStructures();
+        if (creatingFsForStudentModal && savedFs && savedFs.id) {
+          setStudentForm((prev) => ({
+            ...prev,
+            fee_structure: String(savedFs.id),
+            duration: savedFs.duration || prev.duration
+          }));
+        }
+        setCreatingFsForStudentModal(false);
       } else {
         const err = await res.json().catch(() => ({}));
         triggerToast(JSON.stringify(err) || 'Failed to save fee structure.', 'error');
@@ -614,6 +821,7 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
         setActiveReceipt(data.receipt);
         setActiveReceiptStudent(data.student || selectedCollectStudent);
         fetchStudents({ fee_status: collectFilterStatus === 'all' ? '' : collectFilterStatus, search: collectSearch.trim() });
+        fetchDueReminders();
       } else {
         triggerToast(data.error || 'Failed to collect fee.', 'error');
       }
@@ -621,6 +829,141 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
       triggerToast('Network error collecting fee.', 'error');
     } finally {
       setCollectingFee(false);
+    }
+  };
+
+  // Open Cancel Payment Modal
+  const openCancelPaymentModal = (receipt) => {
+    setCancelTargetReceipt(receipt);
+    setCancelReason('');
+  };
+
+  const handleRequestCancelPayment = async (e) => {
+    e.preventDefault();
+    if (!cancelTargetReceipt || !cancelReason.trim()) return;
+    setSubmittingCancel(true);
+    try {
+      const res = await fetch(`${apiBase}/internship/payments/${cancelTargetReceipt.id}/request-cancel/`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Token ${token}` },
+        body: JSON.stringify({ reason: cancelReason.trim() })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        triggerToast(data.message || 'Cancellation request submitted for approval.');
+        setCancelTargetReceipt(null);
+        setCancelReason('');
+        if (data.student) {
+          if (profileStudent?.id === data.student.id) setProfileStudent(data.student);
+          if (selectedCollectStudent?.id === data.student.id) setSelectedCollectStudent(data.student);
+        }
+        if (activeTab === 'reports') fetchReports();
+        if (activeTab === 'students') fetchStudents();
+        if (activeTab === 'fee-collection') fetchStudents({ fee_status: collectFilterStatus === 'all' ? '' : collectFilterStatus, search: collectSearch.trim() });
+        if (canAnyApproval) fetchApprovals();
+      } else {
+        triggerToast(data.error || 'Failed to request payment cancellation.', 'error');
+      }
+    } catch (err) {
+      triggerToast('Network error submitting cancellation request.', 'error');
+    } finally {
+      setSubmittingCancel(false);
+    }
+  };
+
+  // Open Refund Request Modal
+  const openRefundModal = (receipt) => {
+    const maxRefund = Number(receipt.refundable_amount ?? receipt.amount_paid ?? 0);
+    setRefundTargetReceipt(receipt);
+    setRefundForm({
+      refund_amount: maxRefund > 0 ? String(maxRefund) : '',
+      refund_mode: receipt.payment_mode || 'Cash',
+      refund_date: new Date().toISOString().split('T')[0],
+      reason: ''
+    });
+  };
+
+  const handleRequestRefundSubmit = async (e) => {
+    e.preventDefault();
+    if (!refundTargetReceipt) return;
+    const amt = Number(refundForm.refund_amount || 0);
+    if (amt <= 0) {
+      triggerToast('Enter a valid refund amount greater than 0.', 'error');
+      return;
+    }
+    if (!refundForm.reason.trim()) {
+      triggerToast('Please enter a refund reason.', 'error');
+      return;
+    }
+    setSubmittingRefund(true);
+    try {
+      const res = await fetch(`${apiBase}/internship/refunds/`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Token ${token}` },
+        body: JSON.stringify({
+          payment: refundTargetReceipt.id,
+          refund_amount: amt,
+          refund_mode: refundForm.refund_mode,
+          refund_date: refundForm.refund_date,
+          reason: refundForm.reason.trim()
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        triggerToast(data.message || 'Refund request submitted for approval.');
+        setRefundTargetReceipt(null);
+        if (data.student) {
+          if (profileStudent?.id === data.student.id) setProfileStudent(data.student);
+          if (selectedCollectStudent?.id === data.student.id) setSelectedCollectStudent(data.student);
+        }
+        if (activeTab === 'reports') fetchReports();
+        if (activeTab === 'students') fetchStudents();
+        if (activeTab === 'fee-collection') fetchStudents({ fee_status: collectFilterStatus === 'all' ? '' : collectFilterStatus, search: collectSearch.trim() });
+        if (canAnyApproval) fetchApprovals();
+      } else {
+        triggerToast(data.error || 'Failed to submit refund request.', 'error');
+      }
+    } catch (err) {
+      triggerToast('Network error submitting refund request.', 'error');
+    } finally {
+      setSubmittingRefund(false);
+    }
+  };
+
+  // Submit Cancel or Refund Approval / Rejection
+  const handleConfirmReviewAction = async (e) => {
+    e.preventDefault();
+    if (!reviewModal) return;
+    setSubmittingReview(true);
+    try {
+      const url = reviewModal.type === 'cancel'
+        ? `${apiBase}/internship/payments/${reviewModal.item.id}/review-cancel/`
+        : `${apiBase}/internship/refunds/${reviewModal.item.id}/review/`;
+
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Token ${token}` },
+        body: JSON.stringify({ action: reviewModal.action, remarks: reviewRemarks.trim() })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        triggerToast(data.message || 'Decision saved successfully.');
+        setReviewModal(null);
+        setReviewRemarks('');
+        fetchApprovals();
+        fetchDueReminders();
+        if (activeTab === 'reports') fetchReports();
+        if (data.student) {
+          if (profileStudent?.id === data.student.id) setProfileStudent(data.student);
+          if (selectedCollectStudent?.id === data.student.id) setSelectedCollectStudent(data.student);
+        }
+      } else {
+        triggerToast(data.error || 'Failed to process approval.', 'error');
+      }
+    } catch (err) {
+      triggerToast('Network error processing approval.', 'error');
+    } finally {
+      setSubmittingReview(false);
     }
   };
 
@@ -746,29 +1089,60 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
     if (!summary) return null;
     if (summary.fee_status === 'Paid') {
       return (
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '2px 8px', borderRadius: '12px', fontSize: '11px', fontWeight: '700', backgroundColor: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0' }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '3px 9px', borderRadius: '12px', fontSize: '11px', fontWeight: '700', backgroundColor: '#065f46', color: '#ffffff', border: '1px solid #064e3b' }}>
           <CheckCircle2 size={12} /> Paid
         </span>
       );
     }
     if (summary.fee_status === 'Overdue') {
       return (
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '2px 8px', borderRadius: '12px', fontSize: '11px', fontWeight: '700', backgroundColor: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca' }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '3px 9px', borderRadius: '12px', fontSize: '11px', fontWeight: '800', backgroundColor: '#991b1b', color: '#ffffff', border: '1px solid #7f1d1d', boxShadow: '0 1px 2px rgba(153,27,27,0.25)' }}>
           <AlertTriangle size={12} /> Fee Overdue
         </span>
       );
     }
     if (summary.fee_status === 'Pending' || summary.fee_status === 'Partial') {
       return (
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '2px 8px', borderRadius: '12px', fontSize: '11px', fontWeight: '700', backgroundColor: '#fffbeb', color: '#b45309', border: '1px solid #fde68a' }}>
-          <Bell size={12} /> Fee Pending
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '3px 9px', borderRadius: '12px', fontSize: '11px', fontWeight: '800', backgroundColor: '#92400e', color: '#ffffff', border: '1px solid #78350f', boxShadow: '0 1px 2px rgba(146,64,14,0.25)' }}>
+          <Bell size={12} /> Fee Due
         </span>
       );
     }
     return (
-      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '2px 8px', borderRadius: '12px', fontSize: '11px', fontWeight: '600', backgroundColor: '#f1f5f9', color: '#64748b', border: '1px solid #cbd5e1' }}>
+      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '3px 9px', borderRadius: '12px', fontSize: '11px', fontWeight: '600', backgroundColor: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1' }}>
         Not Assigned
       </span>
+    );
+  };
+
+  const renderReceiptStatusBadge = (p) => {
+    const cs = p.cancellation_status || 'None';
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', alignItems: 'flex-start' }}>
+        {cs === 'Approved' ? (
+          <span style={{ padding: '2px 7px', borderRadius: '10px', fontSize: '10.5px', fontWeight: '800', backgroundColor: '#991b1b', color: '#ffffff' }} title={p.cancellation_reason || ''}>
+            Cancelled
+          </span>
+        ) : cs === 'Pending' ? (
+          <span style={{ padding: '2px 7px', borderRadius: '10px', fontSize: '10.5px', fontWeight: '700', backgroundColor: '#92400e', color: '#ffffff' }} title={`Reason: ${p.cancellation_reason || ''}`}>
+            Cancel Pending
+          </span>
+        ) : (
+          <span style={{ padding: '2px 7px', borderRadius: '10px', fontSize: '10.5px', fontWeight: '700', backgroundColor: '#ecfdf5', color: '#065f46', border: '1px solid #a7f3d0' }}>
+            Active
+          </span>
+        )}
+        {Number(p.approved_refunded_amount || 0) > 0 && (
+          <span style={{ padding: '1px 6px', borderRadius: '8px', fontSize: '10px', fontWeight: '700', backgroundColor: '#581c87', color: '#ffffff' }}>
+            Refunded {formatINR(p.approved_refunded_amount)}
+          </span>
+        )}
+        {Number(p.pending_refund_amount || 0) > 0 && (
+          <span style={{ padding: '1px 6px', borderRadius: '8px', fontSize: '10px', fontWeight: '700', backgroundColor: '#b45309', color: '#ffffff' }}>
+            Refund Pending {formatINR(p.pending_refund_amount)}
+          </span>
+        )}
+      </div>
     );
   };
 
@@ -797,7 +1171,37 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
             </span>
           )}
         </div>
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => { fetchDueReminders(); setIsDuesReminderOpen(true); }}
+            style={{
+              backgroundColor: dueReminderStudents.length > 0 ? '#991b1b' : '#334155',
+              color: '#ffffff',
+              border: 'none',
+              position: 'relative',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '6px',
+              fontWeight: '700',
+              boxShadow: dueReminderStudents.length > 0 ? '0 2px 8px rgba(153, 27, 27, 0.35)' : 'none'
+            }}
+            title="View Fee Dues Reminder (Only Due Students)"
+          >
+            <Bell size={15} />
+            <span>Dues Reminder</span>
+            <span style={{
+              backgroundColor: '#ffffff',
+              color: dueReminderStudents.length > 0 ? '#991b1b' : '#334155',
+              padding: '1px 7px',
+              borderRadius: '10px',
+              fontSize: '11px',
+              fontWeight: '800'
+            }}>
+              {dueReminderStudents.length}
+            </span>
+          </button>
           {canStudents && (
             <>
               <button className="btn btn-secondary btn-sm" onClick={() => setIsCourseModalOpen(true)}>
@@ -845,6 +1249,18 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
             >
               <IconComp size={16} />
               <span>{t.label}</span>
+              {t.key === 'approvals' && pendingApprovalsTotal > 0 && (
+                <span style={{
+                  backgroundColor: '#991b1b',
+                  color: '#ffffff',
+                  padding: '1px 7px',
+                  borderRadius: '10px',
+                  fontSize: '11px',
+                  fontWeight: '800'
+                }}>
+                  {pendingApprovalsTotal}
+                </span>
+              )}
             </button>
           );
         })}
@@ -893,7 +1309,7 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
               <select className="form-control" value={stuFeeStructure} onChange={(e) => setStuFeeStructure(e.target.value)}>
                 <option value="">All Structures</option>
                 <option value="unassigned">Not Assigned</option>
-                {feeStructures.map((fs) => <option key={fs.id} value={fs.id}>{fs.name} ({formatINR(fs.total_fee)})</option>)}
+                {feeStructures.map((fs) => <option key={fs.id} value={fs.id}>{formatFeeStructureOption(fs)}</option>)}
               </select>
             </div>
 
@@ -960,7 +1376,7 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                       <th>Duration</th>
                       <th style={{ textAlign: 'center' }}>Photo</th>
                       <th>Fee Structure</th>
-                      <th style={{ textAlign: 'right' }}>Fee / Paid / Bal</th>
+                      <th style={{ textAlign: 'right' }}>Paid / Bal</th>
                       <th>Fee Status</th>
                       <th>Actions</th>
                     </tr>
@@ -968,31 +1384,45 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                   <tbody>
                     {pagedStudents.map((stu) => {
                       const fs = stu.fee_summary || {};
+                      const rowBg = fs.is_overdue ? '#fee2e2' : (fs.has_pending_fee ? '#fef3c7' : undefined);
+                      const rowLeftBorder = fs.is_overdue ? '4px solid #991b1b' : (fs.has_pending_fee ? '4px solid #b45309' : undefined);
                       return (
-                        <tr key={stu.id} style={{ backgroundColor: fs.is_overdue ? '#fff5f5' : undefined }}>
+                        <tr key={stu.id} style={{ backgroundColor: rowBg, borderLeft: rowLeftBorder }}>
                           <td style={{ fontWeight: '700', color: 'var(--primary)', whiteSpace: 'nowrap' }}>{stu.registration_no}</td>
                           <td>
                             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                              <button
-                                type="button"
-                                onClick={() => handleOpenProfile(stu)}
-                                style={{ background: 'none', border: 'none', padding: 0, textAlign: 'left', cursor: 'pointer', color: '#0f172a', fontWeight: '700', fontSize: '13.5px' }}
-                                title="Click to open Student Profile"
-                              >
-                                {stu.student_name}
-                              </button>
-                              {fs.has_pending_fee && (
-                                <span
+                              {stu.photo_url ? (
+                                <img
+                                  src={resolveMediaUrl(stu.photo_url)}
+                                  alt={stu.student_name}
                                   onClick={() => handleOpenProfile(stu)}
-                                  title={fs.is_overdue ? `Overdue fee: ${formatINR(fs.overdue_amount)}` : `Pending balance: ${formatINR(fs.balance_fee)}`}
-                                  style={{ cursor: 'pointer', display: 'inline-flex', alignItems: 'center', color: fs.is_overdue ? '#dc2626' : '#d97706' }}
-                                >
-                                  <AlertTriangle size={15} />
-                                </span>
-                              )}
-                            </div>
-                            <div style={{ fontSize: '11.5px', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '4px', marginTop: '2px' }}>
-                              <Phone size={11} /> {stu.mobile}
+                                  style={{ width: '32px', height: '32px', borderRadius: '50%', objectFit: 'cover', border: '1.5px solid #cbd5e1', cursor: 'pointer', flexShrink: 0 }}
+                                />
+                              ) : null}
+                              <div>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenProfile(stu)}
+                                    style={{ background: 'none', border: 'none', padding: 0, textAlign: 'left', cursor: 'pointer', color: '#0f172a', fontWeight: '700', fontSize: '13.5px' }}
+                                    title="Click to open Student Profile"
+                                  >
+                                    {stu.student_name}
+                                  </button>
+                                  {fs.has_pending_fee && (
+                                    <span
+                                      onClick={() => handleOpenProfile(stu)}
+                                      title={fs.is_overdue ? `Overdue fee: ${formatINR(fs.overdue_amount)}` : `Pending balance: ${formatINR(fs.balance_fee)}`}
+                                      style={{ cursor: 'pointer', display: 'inline-flex', alignItems: 'center', color: fs.is_overdue ? '#991b1b' : '#92400e' }}
+                                    >
+                                      <AlertTriangle size={15} />
+                                    </span>
+                                  )}
+                                </div>
+                                <div style={{ fontSize: '11.5px', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '4px', marginTop: '2px' }}>
+                                  <Phone size={11} /> {stu.mobile}
+                                </div>
+                              </div>
                             </div>
                           </td>
                           <td style={{ fontWeight: '600', color: '#0369a1' }}>{stu.course_name}</td>
@@ -1012,11 +1442,29 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                               {stu.has_photo ? 'Yes' : 'No'}
                             </span>
                           </td>
-                          <td>{stu.fee_structure_name || <span style={{ color: '#94a3b8', fontStyle: 'italic' }}>Not Assigned</span>}</td>
+                          <td>
+                            {stu.fee_structure_name ? (
+                              <div>
+                                <div style={{ fontWeight: '700', color: '#0f172a', fontSize: '12.5px' }}>
+                                  {stu.fee_structure_name}
+                                  {stu.fee_structure_duration ? <span style={{ color: '#475569', fontWeight: '600' }}> ({stu.fee_structure_duration})</span> : null}
+                                </div>
+                                <div style={{ fontSize: '12px', color: '#1e3a8a', fontWeight: '700', marginTop: '2px' }}>
+                                  Total: {formatINR(fs.total_fee)}
+                                </div>
+                              </div>
+                            ) : (
+                              <span style={{ color: '#94a3b8', fontStyle: 'italic' }}>Not Assigned</span>
+                            )}
+                          </td>
                           <td style={{ textAlign: 'right', whiteSpace: 'nowrap', fontSize: '12px' }}>
-                            <div>Total: <strong>{formatINR(fs.total_fee)}</strong></div>
-                            <div style={{ color: '#166534' }}>Paid: <strong>{formatINR(fs.total_paid)}</strong></div>
-                            {fs.balance_fee > 0 && <div style={{ color: '#dc2626' }}>Bal: <strong>{formatINR(fs.balance_fee)}</strong></div>}
+                            <div style={{ color: '#065f46' }}>Paid: <strong>{formatINR(fs.total_paid)}</strong></div>
+                            <div style={{ color: fs.balance_fee > 0 ? '#991b1b' : '#065f46', fontWeight: fs.balance_fee > 0 ? '800' : '600' }}>
+                              Bal: <strong>{formatINR(fs.balance_fee)}</strong>
+                            </div>
+                            {fs.total_refunded > 0 && (
+                              <div style={{ color: '#581c87', fontSize: '11px' }}>Ref: {formatINR(fs.total_refunded)}</div>
+                            )}
                           </td>
                           <td>{renderFeeBadge(fs)}</td>
                           <td>
@@ -1407,12 +1855,12 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
 
                   {/* Student's Past Receipts */}
                   {(stu.payments || []).length > 0 && (
-                    <div>
+                    <div style={{ marginBottom: '18px' }}>
                       <div style={{ fontSize: '12.5px', fontWeight: '700', color: '#334155', marginBottom: '8px' }}>
                         Generated Receipts History ({stu.payments.length})
                       </div>
                       <div className="table-container">
-                        <table className="data-table" style={{ fontSize: '12.5px' }}>
+                        <table className="data-table" style={{ fontSize: '12px' }}>
                           <thead>
                             <tr>
                               <th>Receipt No</th>
@@ -1420,26 +1868,107 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                               <th>Installment</th>
                               <th>Mode</th>
                               <th style={{ textAlign: 'right' }}>Amount Paid</th>
-                              <th>Action</th>
+                              <th>Status</th>
+                              <th>Actions</th>
                             </tr>
                           </thead>
                           <tbody>
-                            {stu.payments.map((p) => (
-                              <tr key={p.id}>
-                                <td style={{ fontWeight: '700', color: 'var(--primary)', fontFamily: 'monospace' }}>{p.receipt_number}</td>
-                                <td>{p.payment_date}</td>
-                                <td>{p.installment_label || '-'}</td>
-                                <td>{p.payment_mode}</td>
-                                <td style={{ textAlign: 'right', fontWeight: '700', color: '#166534' }}>{formatINR(p.amount_paid)}</td>
+                            {stu.payments.map((p) => {
+                              const isCancelled = p.cancellation_status === 'Approved';
+                              const canCancel = p.cancellation_status === 'None' || p.cancellation_status === 'Rejected';
+                              const canRefund = !isCancelled && Number(p.refundable_amount || 0) > 0;
+                              return (
+                                <tr key={p.id} style={{ backgroundColor: isCancelled ? '#fef2f2' : undefined, opacity: isCancelled ? 0.85 : 1 }}>
+                                  <td style={{ fontWeight: '700', color: 'var(--primary)', fontFamily: 'monospace' }}>{p.receipt_number}</td>
+                                  <td style={{ whiteSpace: 'nowrap' }}>{p.payment_date}</td>
+                                  <td>{p.installment_label || '-'}</td>
+                                  <td>{p.payment_mode}</td>
+                                  <td style={{ textAlign: 'right', fontWeight: '700', color: isCancelled ? '#991b1b' : '#166534', textDecoration: isCancelled ? 'line-through' : 'none' }}>
+                                    {formatINR(p.amount_paid)}
+                                  </td>
+                                  <td>{renderReceiptStatusBadge(p)}</td>
+                                  <td>
+                                    <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                                      <button
+                                        type="button"
+                                        className="btn btn-secondary btn-sm"
+                                        style={{ padding: '3px 7px', fontSize: '11px' }}
+                                        onClick={() => { setActiveReceipt(p); setActiveReceiptStudent(stu); }}
+                                      >
+                                        <Printer size={12} /> Print
+                                      </button>
+                                      {canCancel && (
+                                        <button
+                                          type="button"
+                                          className="btn btn-secondary btn-sm"
+                                          style={{ padding: '3px 7px', fontSize: '11px', color: '#991b1b', borderColor: '#fca5a5', backgroundColor: '#fef2f2' }}
+                                          onClick={() => openCancelPaymentModal(p)}
+                                          title="Request Payment Cancellation"
+                                        >
+                                          <XCircle size={12} /> Cancel
+                                        </button>
+                                      )}
+                                      {canRefund && (
+                                        <button
+                                          type="button"
+                                          className="btn btn-secondary btn-sm"
+                                          style={{ padding: '3px 7px', fontSize: '11px', color: '#6b21a8', borderColor: '#d8b4fe', backgroundColor: '#faf5ff' }}
+                                          onClick={() => openRefundModal(p)}
+                                          title="Request Fee Refund"
+                                        >
+                                          <RotateCcw size={12} /> Refund
+                                        </button>
+                                      )}
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Student's Refund History (if any) */}
+                  {(stu.refunds || []).length > 0 && (
+                    <div>
+                      <div style={{ fontSize: '12.5px', fontWeight: '700', color: '#581c87', marginBottom: '8px' }}>
+                        Refund History ({stu.refunds.length})
+                      </div>
+                      <div className="table-container">
+                        <table className="data-table" style={{ fontSize: '12px' }}>
+                          <thead>
+                            <tr>
+                              <th>Refund Ref</th>
+                              <th>Receipt No</th>
+                              <th>Date</th>
+                              <th>Mode</th>
+                              <th style={{ textAlign: 'right' }}>Refund Amt</th>
+                              <th>Reason</th>
+                              <th>Status</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {stu.refunds.map((rf) => (
+                              <tr key={rf.id}>
+                                <td style={{ fontFamily: 'monospace', fontWeight: '700', color: '#581c87' }}>{rf.refund_receipt_number}</td>
+                                <td style={{ fontFamily: 'monospace' }}>{rf.payment_receipt_number}</td>
+                                <td>{rf.refund_date}</td>
+                                <td>{rf.refund_mode}</td>
+                                <td style={{ textAlign: 'right', fontWeight: '700', color: '#991b1b' }}>{formatINR(rf.refund_amount)}</td>
+                                <td>{rf.reason}</td>
                                 <td>
-                                  <button
-                                    type="button"
-                                    className="btn btn-secondary btn-sm"
-                                    style={{ padding: '4px 8px', fontSize: '11px' }}
-                                    onClick={() => { setActiveReceipt(p); setActiveReceiptStudent(stu); }}
-                                  >
-                                    <Printer size={12} /> Receipt
-                                  </button>
+                                  <span style={{
+                                    padding: '2px 7px',
+                                    borderRadius: '10px',
+                                    fontSize: '10.5px',
+                                    fontWeight: '700',
+                                    backgroundColor: rf.status === 'Approved' ? '#581c87' : (rf.status === 'Pending' ? '#92400e' : '#64748b'),
+                                    color: '#ffffff'
+                                  }}>
+                                    {rf.status}
+                                  </span>
                                 </td>
                               </tr>
                             ))}
@@ -1504,12 +2033,20 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
             </div>
             <div className="card" style={{ padding: '16px' }}>
               <div style={{ fontSize: '11.5px', color: 'var(--text-muted)', fontWeight: '700', textTransform: 'uppercase' }}>
-                {reportSubTab === 'revenue' ? 'Total Revenue Collected' : 'Total Fee Paid'}
+                {reportSubTab === 'revenue' ? 'Net Revenue Collected' : 'Net Fee Paid'}
               </div>
               <div style={{ fontSize: '24px', fontWeight: '800', color: '#166534', marginTop: '4px' }}>
                 {formatINR(reportSubTab === 'revenue' ? reportData.summary?.revenue_total : reportData.summary?.total_fee_paid)}
               </div>
-              <div style={{ fontSize: '11.5px', color: '#15803d', marginTop: '2px' }}>{reportData.summary?.receipts_count || 0} receipt(s)</div>
+              <div style={{ fontSize: '11px', color: '#15803d', marginTop: '2px' }}>
+                {reportData.summary?.receipts_count || 0} active receipt(s)
+                {Number(reportData.summary?.approved_refunds_total || 0) > 0 && (
+                  <span style={{ color: '#6b21a8', fontWeight: '700' }}> • Refunded: -{formatINR(reportData.summary.approved_refunds_total)}</span>
+                )}
+                {Number(reportData.summary?.cancelled_total || 0) > 0 && (
+                  <span style={{ color: '#991b1b', fontWeight: '700' }}> • Cancelled: {formatINR(reportData.summary.cancelled_total)}</span>
+                )}
+              </div>
             </div>
             <div className="card" style={{ padding: '16px' }}>
               <div style={{ fontSize: '11.5px', color: 'var(--text-muted)', fontWeight: '700', textTransform: 'uppercase' }}>Total Pending Balance</div>
@@ -1542,7 +2079,7 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
               <label className="form-label">Assigned Fee Structure</label>
               <select className="form-control" value={repFeeStructure} onChange={(e) => setRepFeeStructure(e.target.value)}>
                 <option value="">All Fee Structures</option>
-                {feeStructures.map((fs) => <option key={fs.id} value={fs.id}>{fs.name}</option>)}
+                {feeStructures.map((fs) => <option key={fs.id} value={fs.id}>{formatFeeStructureOption(fs)}</option>)}
               </select>
             </div>
             <div className="filter-item">
@@ -1647,66 +2184,163 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
               {/* Receipt Transaction Ledger */}
               {(() => {
                 const receipts = reportData.revenue?.receipts || [];
+                const refundsList = reportData.revenue?.refunds || [];
                 const totalP = Math.max(1, Math.ceil(receipts.length / repPageSize));
                 const safeP = Math.min(repPage, totalP);
                 const slice = receipts.slice((safeP - 1) * repPageSize, safeP * repPageSize);
-                return receipts.length === 0 ? (
-                  <div className="card" style={{ textAlign: 'center', padding: '40px', color: 'var(--text-muted)' }}>No fee receipts match the selected filters.</div>
-                ) : (
+                return (
                   <>
-                    <div className="table-container">
-                      <table className="data-table">
-                        <thead>
-                          <tr>
-                            <th>Receipt No</th>
-                            <th>Date</th>
-                            <th>Student</th>
-                            <th>Course</th>
-                            <th>College</th>
-                            <th>Fee Structure</th>
-                            <th>Mode</th>
-                            <th style={{ textAlign: 'right' }}>Amount (₹)</th>
-                            <th>Collected By</th>
-                            <th>Receipt</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {slice.map((r) => (
-                            <tr key={r.id}>
-                              <td style={{ fontFamily: 'monospace', fontWeight: '700', color: 'var(--primary)' }}>{r.receipt_number}</td>
-                              <td style={{ whiteSpace: 'nowrap' }}>{r.payment_date}</td>
-                              <td>
-                                <strong>{r.student_name}</strong>
-                                <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{r.registration_no}</div>
-                              </td>
-                              <td>{r.course_name}</td>
-                              <td>{r.college_name}</td>
-                              <td>{r.fee_structure_name || '-'}</td>
-                              <td>{r.payment_mode}</td>
-                              <td style={{ textAlign: 'right', fontWeight: '800', color: '#166534' }}>{formatINR(r.amount_paid)}</td>
-                              <td>{r.collected_by_username || '-'}</td>
-                              <td>
-                                <button
-                                  type="button"
-                                  className="btn btn-secondary btn-sm"
-                                  style={{ padding: '4px 8px', fontSize: '11px' }}
-                                  onClick={() => { setActiveReceipt(r); setActiveReceiptStudent(null); }}
-                                >
-                                  <Printer size={12} /> Print
-                                </button>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                    <PaginationBar
-                      currentPage={safeP}
-                      pageSize={repPageSize}
-                      totalItems={receipts.length}
-                      onPageChange={setRepPage}
-                      onPageSizeChange={(sz) => { setRepPageSize(sz); setRepPage(1); }}
-                    />
+                    {receipts.length === 0 ? (
+                      <div className="card" style={{ textAlign: 'center', padding: '40px', color: 'var(--text-muted)' }}>No fee receipts match the selected filters.</div>
+                    ) : (
+                      <>
+                        <div className="table-container">
+                          <table className="data-table">
+                            <thead>
+                              <tr>
+                                <th>Receipt No</th>
+                                <th>Date</th>
+                                <th>Student</th>
+                                <th>Course</th>
+                                <th>Fee Structure</th>
+                                <th>Mode</th>
+                                <th style={{ textAlign: 'right' }}>Gross (₹)</th>
+                                <th style={{ textAlign: 'right' }}>Refund (₹)</th>
+                                <th style={{ textAlign: 'right' }}>Net (₹)</th>
+                                <th>Status</th>
+                                <th>Actions</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {slice.map((r) => {
+                                const isCancelled = r.cancellation_status === 'Approved';
+                                const canCancel = r.cancellation_status === 'None' || r.cancellation_status === 'Rejected';
+                                const canRefund = !isCancelled && Number(r.refundable_amount || 0) > 0;
+                                return (
+                                  <tr key={r.id} style={{ backgroundColor: isCancelled ? '#fef2f2' : undefined }}>
+                                    <td style={{ fontFamily: 'monospace', fontWeight: '700', color: 'var(--primary)' }}>{r.receipt_number}</td>
+                                    <td style={{ whiteSpace: 'nowrap' }}>{r.payment_date}</td>
+                                    <td>
+                                      <strong>{r.student_name}</strong>
+                                      <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{r.registration_no}</div>
+                                    </td>
+                                    <td>{r.course_name}</td>
+                                    <td>{r.fee_structure_name || '-'}</td>
+                                    <td>{r.payment_mode}</td>
+                                    <td style={{ textAlign: 'right', fontWeight: '700', color: isCancelled ? '#991b1b' : '#334155', textDecoration: isCancelled ? 'line-through' : 'none' }}>
+                                      {formatINR(r.amount_paid)}
+                                    </td>
+                                    <td style={{ textAlign: 'right', fontWeight: '700', color: Number(r.approved_refunded_amount || 0) > 0 ? '#6b21a8' : '#94a3b8' }}>
+                                      {Number(r.approved_refunded_amount || 0) > 0 ? `-${formatINR(r.approved_refunded_amount)}` : '₹0'}
+                                    </td>
+                                    <td style={{ textAlign: 'right', fontWeight: '800', color: isCancelled ? '#991b1b' : '#166534' }}>
+                                      {formatINR(r.net_amount)}
+                                    </td>
+                                    <td>{renderReceiptStatusBadge(r)}</td>
+                                    <td>
+                                      <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                                        <button
+                                          type="button"
+                                          className="btn btn-secondary btn-sm"
+                                          style={{ padding: '3px 7px', fontSize: '11px' }}
+                                          onClick={() => { setActiveReceipt(r); setActiveReceiptStudent(null); }}
+                                        >
+                                          <Printer size={12} /> Print
+                                        </button>
+                                        {canCancel && (
+                                          <button
+                                            type="button"
+                                            className="btn btn-secondary btn-sm"
+                                            style={{ padding: '3px 7px', fontSize: '11px', color: '#991b1b', borderColor: '#fca5a5', backgroundColor: '#fef2f2' }}
+                                            onClick={() => openCancelPaymentModal(r)}
+                                            title="Cancel Payment"
+                                          >
+                                            <XCircle size={12} /> Cancel
+                                          </button>
+                                        )}
+                                        {canRefund && (
+                                          <button
+                                            type="button"
+                                            className="btn btn-secondary btn-sm"
+                                            style={{ padding: '3px 7px', fontSize: '11px', color: '#6b21a8', borderColor: '#d8b4fe', backgroundColor: '#faf5ff' }}
+                                            onClick={() => openRefundModal(r)}
+                                            title="Refund Payment"
+                                          >
+                                            <RotateCcw size={12} /> Refund
+                                          </button>
+                                        )}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                        <PaginationBar
+                          currentPage={safeP}
+                          pageSize={repPageSize}
+                          totalItems={receipts.length}
+                          onPageChange={setRepPage}
+                          onPageSizeChange={(sz) => { setRepPageSize(sz); setRepPage(1); }}
+                        />
+                      </>
+                    )}
+
+                    {/* Refund Transactions Ledger in Revenue Report */}
+                    {refundsList.length > 0 && (
+                      <div style={{ marginTop: '22px' }}>
+                        <h3 style={{ margin: '0 0 10px', fontSize: '14.5px', fontWeight: '800', color: '#581c87' }}>
+                          Refund Transactions Ledger ({refundsList.length})
+                        </h3>
+                        <div className="table-container">
+                          <table className="data-table" style={{ fontSize: '12.5px' }}>
+                            <thead>
+                              <tr>
+                                <th>Refund Ref</th>
+                                <th>Orig. Receipt</th>
+                                <th>Refund Date</th>
+                                <th>Student</th>
+                                <th>Mode</th>
+                                <th style={{ textAlign: 'right' }}>Refund Amt (₹)</th>
+                                <th>Reason</th>
+                                <th>Status</th>
+                                <th>Approved By</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {refundsList.map((rf) => (
+                                <tr key={rf.id}>
+                                  <td style={{ fontFamily: 'monospace', fontWeight: '700', color: '#581c87' }}>{rf.refund_receipt_number}</td>
+                                  <td style={{ fontFamily: 'monospace' }}>{rf.payment_receipt_number}</td>
+                                  <td style={{ whiteSpace: 'nowrap' }}>{rf.refund_date}</td>
+                                  <td>
+                                    <strong>{rf.student_name}</strong>
+                                    <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{rf.registration_no}</div>
+                                  </td>
+                                  <td>{rf.refund_mode}</td>
+                                  <td style={{ textAlign: 'right', fontWeight: '800', color: '#991b1b' }}>{formatINR(rf.refund_amount)}</td>
+                                  <td>{rf.reason}</td>
+                                  <td>
+                                    <span style={{
+                                      padding: '2px 8px',
+                                      borderRadius: '10px',
+                                      fontSize: '11px',
+                                      fontWeight: '700',
+                                      backgroundColor: rf.status === 'Approved' ? '#581c87' : (rf.status === 'Pending' ? '#92400e' : '#64748b'),
+                                      color: '#ffffff'
+                                    }}>
+                                      {rf.status}
+                                    </span>
+                                  </td>
+                                  <td>{rf.approved_by_username || '-'}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
                   </>
                 );
               })()}
@@ -1750,10 +2384,18 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                           <td style={{ whiteSpace: 'nowrap' }}>{r.date_of_joining}</td>
                           <td>{r.duration}</td>
                           <td>{r.has_photo ? 'Yes' : 'No'}</td>
-                          <td>{r.fee_structure_name}</td>
+                          <td>
+                            {r.fee_structure_name}
+                            {r.fee_structure_duration ? <span style={{ color: '#64748b', fontSize: '11.5px' }}> ({r.fee_structure_duration})</span> : null}
+                          </td>
                           <td style={{ textAlign: 'right', fontWeight: '600' }}>{formatINR(r.total_fee)}</td>
-                          <td style={{ textAlign: 'right', fontWeight: '700', color: '#166534' }}>{formatINR(r.total_paid)}</td>
-                          <td style={{ textAlign: 'right', fontWeight: '700', color: r.balance_fee > 0 ? '#dc2626' : '#166534' }}>{formatINR(r.balance_fee)}</td>
+                          <td style={{ textAlign: 'right', fontWeight: '700', color: '#166534' }}>
+                            {formatINR(r.total_paid)}
+                            {Number(r.total_refunded || 0) > 0 && (
+                              <div style={{ fontSize: '10.5px', color: '#6b21a8' }}>Ref: -{formatINR(r.total_refunded)}</div>
+                            )}
+                          </td>
+                          <td style={{ textAlign: 'right', fontWeight: '700', color: r.balance_fee > 0 ? '#991b1b' : '#166534' }}>{formatINR(r.balance_fee)}</td>
                           <td>{renderFeeBadge(r)}</td>
                         </tr>
                       ))}
@@ -1770,6 +2412,231 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
               </>
             );
           })()}
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB 5: CANCEL PAYMENT & REFUND APPROVALS                          */}
+      {/* ================================================================= */}
+      {activeTab === 'approvals' && canAnyApproval && (
+        <div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '10px' }}>
+            <div>
+              <h2 style={{ margin: 0, fontSize: '16.5px', fontWeight: '800', color: '#0f172a', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <ShieldCheck size={19} color="var(--primary)" /> <span>Payment Cancellation &amp; Refund Approvals</span>
+              </h2>
+              <p style={{ margin: '2px 0 0', fontSize: '12.5px', color: 'var(--text-muted)' }}>
+                Cancellations and refunds only take effect on student balances and revenue reports once approved here. All requests and decisions are stored permanently in the database.
+              </p>
+            </div>
+            <div style={{ display: 'flex', gap: '8px' }}>
+              <button
+                type="button"
+                className={`btn btn-sm ${approvalFilter === 'Pending' ? 'btn-primary' : 'btn-secondary'}`}
+                onClick={() => setApprovalFilter('Pending')}
+              >
+                Pending Only ({pendingApprovalsTotal})
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${approvalFilter === 'all' ? 'btn-primary' : 'btn-secondary'}`}
+                onClick={() => setApprovalFilter('all')}
+              >
+                All History
+              </button>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={fetchApprovals}>
+                <RefreshCw size={14} /> Refresh
+              </button>
+            </div>
+          </div>
+
+          {loadingApprovals ? (
+            <div style={{ display: 'flex', justifyContent: 'center', padding: '50px' }}><span className="spinner"></span></div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '22px' }}>
+              {/* Cancel Payment Approvals Section */}
+              {canCancelApprove && (() => {
+                const list = approvalFilter === 'Pending'
+                  ? cancelRequests.filter((c) => c.cancellation_status === 'Pending')
+                  : cancelRequests;
+                return (
+                  <div className="card" style={{ padding: '18px' }}>
+                    <h3 style={{ margin: '0 0 12px', fontSize: '15px', fontWeight: '800', color: '#991b1b', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <XCircle size={17} /> <span>Payment Cancellation Requests ({list.length})</span>
+                    </h3>
+                    {list.length === 0 ? (
+                      <div style={{ padding: '24px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px' }}>
+                        No {approvalFilter === 'Pending' ? 'pending ' : ''}payment cancellation requests.
+                      </div>
+                    ) : (
+                      <div className="table-container">
+                        <table className="data-table" style={{ fontSize: '12.5px' }}>
+                          <thead>
+                            <tr>
+                              <th>Receipt No</th>
+                              <th>Student</th>
+                              <th>Payment Date &amp; Mode</th>
+                              <th style={{ textAlign: 'right' }}>Amount</th>
+                              <th>Requested By</th>
+                              <th>Cancellation Reason</th>
+                              <th>Status</th>
+                              <th>Decision / Action</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {list.map((c) => (
+                              <tr key={c.id} style={{ backgroundColor: c.cancellation_status === 'Pending' ? '#fffbeb' : undefined }}>
+                                <td style={{ fontFamily: 'monospace', fontWeight: '700', color: 'var(--primary)' }}>{c.receipt_number}</td>
+                                <td>
+                                  <strong>{c.student_name}</strong>
+                                  <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{c.registration_no} • {c.course_name}</div>
+                                </td>
+                                <td>{c.payment_date}<div style={{ fontSize: '11px', color: '#64748b' }}>{c.payment_mode}</div></td>
+                                <td style={{ textAlign: 'right', fontWeight: '800', color: '#991b1b' }}>{formatINR(c.amount_paid)}</td>
+                                <td>{c.cancellation_requested_by_username || '-'}</td>
+                                <td style={{ maxWidth: '240px' }}>{c.cancellation_reason}</td>
+                                <td>
+                                  <span style={{
+                                    padding: '2px 8px',
+                                    borderRadius: '10px',
+                                    fontSize: '11px',
+                                    fontWeight: '700',
+                                    backgroundColor: c.cancellation_status === 'Approved' ? '#991b1b' : (c.cancellation_status === 'Pending' ? '#92400e' : '#475569'),
+                                    color: '#ffffff'
+                                  }}>
+                                    {c.cancellation_status}
+                                  </span>
+                                </td>
+                                <td>
+                                  {c.cancellation_status === 'Pending' ? (
+                                    <div style={{ display: 'flex', gap: '6px' }}>
+                                      <button
+                                        type="button"
+                                        className="btn btn-primary btn-sm"
+                                        style={{ padding: '4px 9px', fontSize: '11.5px', backgroundColor: '#166534', borderColor: '#166534' }}
+                                        onClick={() => { setReviewModal({ type: 'cancel', action: 'approve', item: c }); setReviewRemarks(''); }}
+                                      >
+                                        Approve
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn btn-secondary btn-sm"
+                                        style={{ padding: '4px 9px', fontSize: '11.5px', color: '#991b1b', borderColor: '#fca5a5' }}
+                                        onClick={() => { setReviewModal({ type: 'cancel', action: 'reject', item: c }); setReviewRemarks(''); }}
+                                      >
+                                        Reject
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <div style={{ fontSize: '11.5px', color: '#475569' }}>
+                                      By: <strong>{c.cancellation_approved_by_username || '-'}</strong>
+                                      {c.cancellation_approval_remarks && <div>Note: {c.cancellation_approval_remarks}</div>}
+                                    </div>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* Refund Approvals Section */}
+              {canRefundApprove && (() => {
+                const list = approvalFilter === 'Pending'
+                  ? refundRequests.filter((r) => r.status === 'Pending')
+                  : refundRequests;
+                return (
+                  <div className="card" style={{ padding: '18px' }}>
+                    <h3 style={{ margin: '0 0 12px', fontSize: '15px', fontWeight: '800', color: '#581c87', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <RotateCcw size={17} /> <span>Fee Refund Requests ({list.length})</span>
+                    </h3>
+                    {list.length === 0 ? (
+                      <div style={{ padding: '24px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px' }}>
+                        No {approvalFilter === 'Pending' ? 'pending ' : ''}fee refund requests.
+                      </div>
+                    ) : (
+                      <div className="table-container">
+                        <table className="data-table" style={{ fontSize: '12.5px' }}>
+                          <thead>
+                            <tr>
+                              <th>Refund Ref</th>
+                              <th>Orig. Receipt</th>
+                              <th>Student</th>
+                              <th>Refund Date &amp; Mode</th>
+                              <th style={{ textAlign: 'right' }}>Refund Amt</th>
+                              <th>Requested By</th>
+                              <th>Refund Reason</th>
+                              <th>Status</th>
+                              <th>Decision / Action</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {list.map((rf) => (
+                              <tr key={rf.id} style={{ backgroundColor: rf.status === 'Pending' ? '#faf5ff' : undefined }}>
+                                <td style={{ fontFamily: 'monospace', fontWeight: '700', color: '#581c87' }}>{rf.refund_receipt_number}</td>
+                                <td style={{ fontFamily: 'monospace' }}>{rf.payment_receipt_number}</td>
+                                <td>
+                                  <strong>{rf.student_name}</strong>
+                                  <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{rf.registration_no} • {rf.course_name}</div>
+                                </td>
+                                <td>{rf.refund_date}<div style={{ fontSize: '11px', color: '#64748b' }}>{rf.refund_mode}</div></td>
+                                <td style={{ textAlign: 'right', fontWeight: '800', color: '#581c87' }}>{formatINR(rf.refund_amount)}</td>
+                                <td>{rf.requested_by_username || '-'}</td>
+                                <td style={{ maxWidth: '240px' }}>{rf.reason}</td>
+                                <td>
+                                  <span style={{
+                                    padding: '2px 8px',
+                                    borderRadius: '10px',
+                                    fontSize: '11px',
+                                    fontWeight: '700',
+                                    backgroundColor: rf.status === 'Approved' ? '#581c87' : (rf.status === 'Pending' ? '#92400e' : '#475569'),
+                                    color: '#ffffff'
+                                  }}>
+                                    {rf.status}
+                                  </span>
+                                </td>
+                                <td>
+                                  {rf.status === 'Pending' ? (
+                                    <div style={{ display: 'flex', gap: '6px' }}>
+                                      <button
+                                        type="button"
+                                        className="btn btn-primary btn-sm"
+                                        style={{ padding: '4px 9px', fontSize: '11.5px', backgroundColor: '#166534', borderColor: '#166534' }}
+                                        onClick={() => { setReviewModal({ type: 'refund', action: 'approve', item: rf }); setReviewRemarks(''); }}
+                                      >
+                                        Approve
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn btn-secondary btn-sm"
+                                        style={{ padding: '4px 9px', fontSize: '11.5px', color: '#991b1b', borderColor: '#fca5a5' }}
+                                        onClick={() => { setReviewModal({ type: 'refund', action: 'reject', item: rf }); setReviewRemarks(''); }}
+                                      >
+                                        Reject
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <div style={{ fontSize: '11.5px', color: '#475569' }}>
+                                      By: <strong>{rf.approved_by_username || '-'}</strong>
+                                      {rf.approval_remarks && <div>Note: {rf.approval_remarks}</div>}
+                                    </div>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
+          )}
         </div>
       )}
 
@@ -1837,7 +2704,16 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                   <input type="date" className="form-control" value={studentForm.date_of_joining} onChange={(e) => setStudentForm({ ...studentForm, date_of_joining: e.target.value })} required />
                 </div>
                 <div className="form-group">
-                  <label className="form-label">Assign Fee Structure</label>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <label className="form-label">Assign Fee Structure</label>
+                    <button
+                      type="button"
+                      onClick={() => openFsModal(null, true)}
+                      style={{ background: 'none', border: 'none', color: 'var(--primary)', fontSize: '11.5px', fontWeight: '700', cursor: 'pointer' }}
+                    >
+                      + New Fee Structure
+                    </button>
+                  </div>
                   <select
                     className="form-control"
                     value={studentForm.fee_structure}
@@ -1854,7 +2730,7 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                     <option value="">-- Select Fee Structure (Optional) --</option>
                     {feeStructures.map((fs) => (
                       <option key={fs.id} value={fs.id}>
-                        {fs.name} — {formatINR(fs.total_fee)} ({(fs.installments || []).length || 1} inst.)
+                        {formatFeeStructureOption(fs)}
                       </option>
                     ))}
                   </select>
@@ -1903,6 +2779,38 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                     <option value="Completed">Completed</option>
                     <option value="Dropped">Dropped</option>
                   </select>
+                </div>
+              </div>
+
+              {/* Upload Student Photo */}
+              <div className="form-group" style={{ backgroundColor: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '10px 12px' }}>
+                <label className="form-label" style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '6px' }}>
+                  <Camera size={14} color="var(--primary)" /> <span>Student Photo (Saved to Profile &amp; DB)</span>
+                </label>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                  {studentPhotoPreview ? (
+                    <img
+                      src={studentPhotoPreview}
+                      alt="Student Preview"
+                      style={{ width: '56px', height: '56px', borderRadius: '8px', objectFit: 'cover', border: '2px solid var(--primary)' }}
+                    />
+                  ) : (
+                    <div style={{ width: '56px', height: '56px', borderRadius: '8px', backgroundColor: '#e2e8f0', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#64748b' }}>
+                      <Camera size={22} />
+                    </div>
+                  )}
+                  <div style={{ flex: 1 }}>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={handleStudentPhotoChange}
+                      className="form-control"
+                      style={{ fontSize: '12.5px', padding: '6px' }}
+                    />
+                    <div style={{ fontSize: '11px', color: '#64748b', marginTop: '3px' }}>
+                      Upload passport photo (JPG / PNG / WebP). Automatically marks Photo Submitted = Yes.
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -1961,17 +2869,39 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
         return (
           <div className="modal-overlay" onClick={() => { setProfileStudent(null); setShowPendingFeePopup(false); }}>
             <div className="modal-content" style={{ maxWidth: '800px' }} onClick={(e) => e.stopPropagation()}>
-              <div className="modal-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '16px' }}>
-                <div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: '12px', fontWeight: '800', color: 'var(--primary)', backgroundColor: '#eff6ff', padding: '2px 8px', borderRadius: '6px' }}>
-                      {profileStudent.registration_no}
-                    </span>
-                    {renderFeeBadge(fs)}
+              <div className="modal-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '16px', gap: '14px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px' }}>
+                    {profileStudent.photo_url ? (
+                      <a href={resolveMediaUrl(profileStudent.photo_url)} target="_blank" rel="noreferrer" title="Click to view full photo">
+                        <img
+                          src={resolveMediaUrl(profileStudent.photo_url)}
+                          alt={profileStudent.student_name}
+                          style={{ width: '74px', height: '74px', borderRadius: '12px', objectFit: 'cover', border: '2px solid var(--primary)', boxShadow: '0 2px 8px rgba(0,0,0,0.12)' }}
+                        />
+                      </a>
+                    ) : (
+                      <div style={{ width: '74px', height: '74px', borderRadius: '12px', backgroundColor: '#e2e8f0', border: '1.5px dashed #94a3b8', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#64748b' }}>
+                        <Camera size={26} />
+                      </div>
+                    )}
+                    <label style={{ fontSize: '10.5px', fontWeight: '700', color: 'var(--primary)', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+                      <Upload size={11} />
+                      <span>{uploadingProfilePhoto ? 'Saving...' : (profileStudent.photo_url ? 'Change Photo' : 'Add Photo')}</span>
+                      <input type="file" accept="image/*" onChange={handleProfilePhotoUpload} style={{ display: 'none' }} disabled={uploadingProfilePhoto} />
+                    </label>
                   </div>
-                  <h2 style={{ margin: '6px 0 2px', fontSize: '21px', fontWeight: '800' }}>{profileStudent.student_name}</h2>
-                  <div style={{ fontSize: '13px', color: '#64748b' }}>
-                    {profileStudent.course_name} • {profileStudent.college_name}
+                  <div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: '12px', fontWeight: '800', color: 'var(--primary)', backgroundColor: '#eff6ff', padding: '2px 8px', borderRadius: '6px' }}>
+                        {profileStudent.registration_no}
+                      </span>
+                      {renderFeeBadge(fs)}
+                    </div>
+                    <h2 style={{ margin: '6px 0 2px', fontSize: '21px', fontWeight: '800' }}>{profileStudent.student_name}</h2>
+                    <div style={{ fontSize: '13px', color: '#64748b' }}>
+                      {profileStudent.course_name} • {profileStudent.college_name}
+                    </div>
                   </div>
                 </div>
                 <button type="button" onClick={() => { setProfileStudent(null); setShowPendingFeePopup(false); }} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)' }}>
@@ -1984,8 +2914,8 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                 <div style={{
                   padding: '14px 16px',
                   borderRadius: '10px',
-                  backgroundColor: fs.is_overdue ? '#fef2f2' : '#fffbeb',
-                  border: `2px solid ${fs.is_overdue ? '#f87171' : '#fbbf24'}`,
+                  backgroundColor: fs.is_overdue ? '#fee2e2' : '#fef3c7',
+                  border: `2px solid ${fs.is_overdue ? '#991b1b' : '#92400e'}`,
                   marginBottom: '18px',
                   display: 'flex',
                   justifyContent: 'space-between',
@@ -1994,12 +2924,12 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                   flexWrap: 'wrap'
                 }}>
                   <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px' }}>
-                    <AlertTriangle size={22} color={fs.is_overdue ? '#dc2626' : '#d97706'} style={{ flexShrink: 0, marginTop: '2px' }} />
+                    <AlertTriangle size={22} color={fs.is_overdue ? '#991b1b' : '#92400e'} style={{ flexShrink: 0, marginTop: '2px' }} />
                     <div>
-                      <div style={{ fontWeight: '800', fontSize: '14px', color: fs.is_overdue ? '#991b1b' : '#92400e' }}>
-                        {fs.is_overdue ? 'Fee Payment Overdue Alert!' : 'Fee Payment Pending Notice'}
+                      <div style={{ fontWeight: '800', fontSize: '14px', color: fs.is_overdue ? '#7f1d1d' : '#78350f' }}>
+                        {fs.is_overdue ? 'Fee Payment Overdue Alert!' : 'Fee Payment Due Notice'}
                       </div>
-                      <div style={{ fontSize: '12.5px', color: fs.is_overdue ? '#b91c1c' : '#92400e', marginTop: '2px' }}>
+                      <div style={{ fontSize: '12.5px', color: fs.is_overdue ? '#991b1b' : '#92400e', marginTop: '2px' }}>
                         Pending Balance: <strong>{formatINR(fs.balance_fee)}</strong>
                         {fs.is_overdue && <> ({fs.overdue_installments_count} overdue installment(s) totaling <strong>{formatINR(fs.overdue_amount)}</strong>)</>}
                         {fs.next_due_date && <> • Due Date: <strong>{fs.next_due_date}</strong></>}
@@ -2011,7 +2941,7 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                       <button
                         type="button"
                         className="btn btn-primary btn-sm"
-                        style={{ backgroundColor: '#dc2626', borderColor: '#dc2626' }}
+                        style={{ backgroundColor: '#991b1b', borderColor: '#991b1b' }}
                         onClick={() => {
                           const target = profileStudent;
                           setProfileStudent(null);
@@ -2023,7 +2953,7 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                         <Wallet size={13} /> Collect Fee Now
                       </button>
                     )}
-                    <button type="button" onClick={() => setShowPendingFeePopup(false)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#64748b' }}>
+                    <button type="button" onClick={() => setShowPendingFeePopup(false)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#475569' }}>
                       <X size={16} />
                     </button>
                   </div>
@@ -2047,7 +2977,7 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                   <select className="form-control" value={assigningFeeId} onChange={(e) => setAssigningFeeId(e.target.value)} style={{ fontSize: '13px' }}>
                     <option value="">-- Not Assigned --</option>
                     {feeStructures.map((f) => (
-                      <option key={f.id} value={f.id}>{f.name} — {formatINR(f.total_fee)}</option>
+                      <option key={f.id} value={f.id}>{formatFeeStructureOption(f)}</option>
                     ))}
                   </select>
                 </div>
@@ -2105,7 +3035,7 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
               {(profileStudent.payments || []).length === 0 ? (
                 <div style={{ fontSize: '12.5px', color: 'var(--text-muted)' }}>No payments recorded yet.</div>
               ) : (
-                <div className="table-container">
+                <div className="table-container" style={{ marginBottom: '16px' }}>
                   <table className="data-table" style={{ fontSize: '12px' }}>
                     <thead>
                       <tr>
@@ -2113,25 +3043,90 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                         <th>Date</th>
                         <th>Mode</th>
                         <th style={{ textAlign: 'right' }}>Amount</th>
-                        <th>Print</th>
+                        <th>Status</th>
+                        <th>Actions</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {profileStudent.payments.map((p) => (
-                        <tr key={p.id}>
-                          <td style={{ fontFamily: 'monospace', fontWeight: '700', color: 'var(--primary)' }}>{p.receipt_number}</td>
-                          <td>{p.payment_date}</td>
-                          <td>{p.payment_mode}</td>
-                          <td style={{ textAlign: 'right', fontWeight: '700', color: '#166534' }}>{formatINR(p.amount_paid)}</td>
-                          <td>
-                            <button type="button" className="btn btn-secondary btn-sm" style={{ padding: '3px 8px', fontSize: '11px' }} onClick={() => { setActiveReceipt(p); setActiveReceiptStudent(profileStudent); }}>
-                              <Printer size={12} /> Print
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
+                      {profileStudent.payments.map((p) => {
+                        const isCancelled = p.cancellation_status === 'Approved';
+                        const canCancel = p.cancellation_status === 'None' || p.cancellation_status === 'Rejected';
+                        const canRefund = !isCancelled && Number(p.refundable_amount || 0) > 0;
+                        return (
+                          <tr key={p.id} style={{ backgroundColor: isCancelled ? '#fef2f2' : undefined }}>
+                            <td style={{ fontFamily: 'monospace', fontWeight: '700', color: 'var(--primary)' }}>{p.receipt_number}</td>
+                            <td>{p.payment_date}</td>
+                            <td>{p.payment_mode}</td>
+                            <td style={{ textAlign: 'right', fontWeight: '700', color: isCancelled ? '#991b1b' : '#166534', textDecoration: isCancelled ? 'line-through' : 'none' }}>
+                              {formatINR(p.amount_paid)}
+                            </td>
+                            <td>{renderReceiptStatusBadge(p)}</td>
+                            <td>
+                              <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                                <button type="button" className="btn btn-secondary btn-sm" style={{ padding: '3px 7px', fontSize: '11px' }} onClick={() => { setActiveReceipt(p); setActiveReceiptStudent(profileStudent); }}>
+                                  <Printer size={12} /> Print
+                                </button>
+                                {canCancel && (
+                                  <button type="button" className="btn btn-secondary btn-sm" style={{ padding: '3px 7px', fontSize: '11px', color: '#991b1b', borderColor: '#fca5a5', backgroundColor: '#fef2f2' }} onClick={() => openCancelPaymentModal(p)}>
+                                    <XCircle size={12} /> Cancel
+                                  </button>
+                                )}
+                                {canRefund && (
+                                  <button type="button" className="btn btn-secondary btn-sm" style={{ padding: '3px 7px', fontSize: '11px', color: '#6b21a8', borderColor: '#d8b4fe', backgroundColor: '#faf5ff' }} onClick={() => openRefundModal(p)}>
+                                    <RotateCcw size={12} /> Refund
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
+                </div>
+              )}
+
+              {/* Student Profile Refund History */}
+              {(profileStudent.refunds || []).length > 0 && (
+                <div>
+                  <h4 style={{ margin: '0 0 8px', fontSize: '13.5px', fontWeight: '700', color: '#581c87' }}>Refund History ({profileStudent.refunds.length})</h4>
+                  <div className="table-container">
+                    <table className="data-table" style={{ fontSize: '12px' }}>
+                      <thead>
+                        <tr>
+                          <th>Refund Ref</th>
+                          <th>Orig. Receipt</th>
+                          <th>Date</th>
+                          <th style={{ textAlign: 'right' }}>Amount</th>
+                          <th>Reason</th>
+                          <th>Status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {profileStudent.refunds.map((rf) => (
+                          <tr key={rf.id}>
+                            <td style={{ fontFamily: 'monospace', fontWeight: '700', color: '#581c87' }}>{rf.refund_receipt_number}</td>
+                            <td style={{ fontFamily: 'monospace' }}>{rf.payment_receipt_number}</td>
+                            <td>{rf.refund_date}</td>
+                            <td style={{ textAlign: 'right', fontWeight: '700', color: '#991b1b' }}>{formatINR(rf.refund_amount)}</td>
+                            <td>{rf.reason}</td>
+                            <td>
+                              <span style={{
+                                padding: '2px 7px',
+                                borderRadius: '10px',
+                                fontSize: '10.5px',
+                                fontWeight: '700',
+                                backgroundColor: rf.status === 'Approved' ? '#581c87' : (rf.status === 'Pending' ? '#92400e' : '#64748b'),
+                                color: '#ffffff'
+                              }}>
+                                {rf.status}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               )}
 
@@ -2147,7 +3142,7 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
       {/* MODAL: CREATE / EDIT FEE STRUCTURE                                */}
       {/* ================================================================= */}
       {isFsModalOpen && (
-        <div className="modal-overlay" onClick={() => setIsFsModalOpen(false)}>
+        <div className="modal-overlay" style={{ zIndex: 1250 }} onClick={() => { setIsFsModalOpen(false); setCreatingFsForStudentModal(false); }}>
           <div className="modal-content" style={{ maxWidth: '640px' }} onClick={(e) => e.stopPropagation()}>
             <div className="modal-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <h2 className="modal-title" style={{ margin: 0 }}>{editingFsId ? 'Edit Fee Structure' : 'Create Fee Structure'}</h2>
@@ -2337,6 +3332,328 @@ export default function InternshipManagement({ token, user, selectedBranch }) {
                 <Printer size={15} /> Print / Save Receipt PDF
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* MODAL: BELL FEE DUES REMINDER (DUES-ONLY STUDENTS LIST)           */}
+      {/* ================================================================= */}
+      {isDuesReminderOpen && (
+        <div className="modal-overlay" style={{ zIndex: 1280 }} onClick={() => setIsDuesReminderOpen(false)}>
+          <div className="modal-content" style={{ maxWidth: '820px' }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '2px solid #991b1b', paddingBottom: '12px', marginBottom: '14px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <div style={{ width: '36px', height: '36px', borderRadius: '10px', backgroundColor: '#991b1b', color: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                  <Bell size={19} />
+                </div>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: '18px', fontWeight: '800', color: '#7f1d1d' }}>
+                    Fee Dues Reminder ({dueReminderStudents.length} Student{dueReminderStudents.length === 1 ? '' : 's'})
+                  </h2>
+                  <div style={{ fontSize: '12px', color: '#64748b' }}>
+                    Showing ONLY students with pending or overdue internship fees
+                  </div>
+                </div>
+              </div>
+              <button type="button" onClick={() => setIsDuesReminderOpen(false)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)' }}>
+                <X size={20} />
+              </button>
+            </div>
+
+            {loadingDuesReminder ? (
+              <div style={{ textAlign: 'center', padding: '40px' }}><span className="spinner"></span></div>
+            ) : dueReminderStudents.length === 0 ? (
+              <div style={{ textAlign: 'center', padding: '40px', color: '#065f46' }}>
+                <CheckCircle2 size={36} style={{ marginBottom: '8px' }} />
+                <div style={{ fontWeight: '700', fontSize: '15px' }}>All Assigned Fees Are Paid!</div>
+                <div style={{ fontSize: '12.5px', color: '#64748b', marginTop: '4px' }}>There are currently no students with pending or overdue fees.</div>
+              </div>
+            ) : (
+              <div className="table-container" style={{ maxHeight: '460px', overflowY: 'auto' }}>
+                <table className="data-table" style={{ fontSize: '12.5px' }}>
+                  <thead>
+                    <tr>
+                      <th>Student</th>
+                      <th>Course &amp; Fee Structure</th>
+                      <th>Next Due Date</th>
+                      <th style={{ textAlign: 'right' }}>Balance Due</th>
+                      <th>Status</th>
+                      <th>Quick Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {dueReminderStudents.map((stu) => {
+                      const fs = stu.fee_summary || {};
+                      return (
+                        <tr key={stu.id} style={{ backgroundColor: fs.is_overdue ? '#fee2e2' : '#fef3c7', borderLeft: fs.is_overdue ? '4px solid #991b1b' : '4px solid #b45309' }}>
+                          <td>
+                            <strong style={{ color: '#0f172a' }}>{stu.student_name}</strong>
+                            <div style={{ fontSize: '11px', color: '#475569' }}>{stu.registration_no} • {stu.mobile}</div>
+                          </td>
+                          <td>
+                            <div style={{ fontWeight: '600', color: '#0369a1' }}>{stu.course_name}</div>
+                            <div style={{ fontSize: '11px', color: '#475569' }}>{stu.fee_structure_name} ({formatINR(fs.total_fee)})</div>
+                          </td>
+                          <td style={{ fontWeight: '700', color: fs.is_overdue ? '#991b1b' : '#92400e', whiteSpace: 'nowrap' }}>
+                            {fs.next_due_date || '-'}
+                          </td>
+                          <td style={{ textAlign: 'right', fontWeight: '800', color: '#991b1b', whiteSpace: 'nowrap' }}>
+                            {formatINR(fs.balance_fee)}
+                          </td>
+                          <td>{renderFeeBadge(fs)}</td>
+                          <td>
+                            <div style={{ display: 'flex', gap: '5px' }}>
+                              {canFeeCollection && (
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-sm"
+                                  style={{ padding: '4px 8px', fontSize: '11px', backgroundColor: '#166534', borderColor: '#166534' }}
+                                  onClick={() => {
+                                    setIsDuesReminderOpen(false);
+                                    handleSelectForCollection(stu);
+                                    handleTabSwitch('fee-collection');
+                                  }}
+                                >
+                                  <Wallet size={12} /> Collect
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                style={{ padding: '4px 8px', fontSize: '11px' }}
+                                onClick={() => {
+                                  setIsDuesReminderOpen(false);
+                                  handleOpenProfile(stu);
+                                }}
+                              >
+                                <Eye size={12} /> Profile
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            <div className="modal-actions" style={{ justifyContent: 'space-between', marginTop: '14px' }}>
+              {canStudents && dueReminderStudents.length > 0 ? (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    setStuFeeStatus('pending');
+                    setIsDuesReminderOpen(false);
+                    handleTabSwitch('students');
+                  }}
+                >
+                  Filter Main Table to Due Students Only
+                </button>
+              ) : <div />}
+              <button type="button" className="btn btn-primary btn-sm" onClick={() => setIsDuesReminderOpen(false)}>Close</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* MODAL: CANCEL PAYMENT REQUEST (WITH REASON)                       */}
+      {/* ================================================================= */}
+      {cancelTargetReceipt && (
+        <div className="modal-overlay" style={{ zIndex: 1350 }} onClick={() => setCancelTargetReceipt(null)}>
+          <div className="modal-content" style={{ maxWidth: '520px' }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <h2 className="modal-title" style={{ margin: 0, color: '#991b1b', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <XCircle size={20} /> <span>Cancel Payment Receipt</span>
+              </h2>
+              <button type="button" onClick={() => setCancelTargetReceipt(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)' }}>
+                <X size={20} />
+              </button>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', padding: '12px', backgroundColor: '#fef2f2', border: '1px solid #fecaca', borderRadius: '8px', fontSize: '12.5px', marginBottom: '14px' }}>
+              <div><strong>Receipt No:</strong> <span style={{ fontFamily: 'monospace', color: '#991b1b' }}>{cancelTargetReceipt.receipt_number}</span></div>
+              <div><strong>Amount Paid:</strong> <strong style={{ color: '#991b1b' }}>{formatINR(cancelTargetReceipt.amount_paid)}</strong></div>
+              <div><strong>Student:</strong> {cancelTargetReceipt.student_name}</div>
+              <div><strong>Payment Date:</strong> {cancelTargetReceipt.payment_date}</div>
+              <div><strong>Mode:</strong> {cancelTargetReceipt.payment_mode}</div>
+              <div><strong>Installment:</strong> {cancelTargetReceipt.installment_label || '-'}</div>
+            </div>
+
+            <div style={{ fontSize: '12px', color: '#92400e', backgroundColor: '#fef3c7', border: '1px solid #f59e0b', borderRadius: '6px', padding: '9px 11px', marginBottom: '14px' }}>
+              <strong>Note:</strong> This cancellation request will be saved in the database and will <strong>only</strong> update the student&apos;s balance and revenue reports once approved by a user with <strong>Cancel Payment Approval</strong> privilege.
+            </div>
+
+            <form onSubmit={handleRequestCancelPayment}>
+              <div className="form-group">
+                <label className="form-label">Reason for Cancellation *</label>
+                <textarea
+                  className="form-control"
+                  rows={3}
+                  placeholder="Enter exact reason for cancelling this payment (e.g. duplicate entry, wrong amount entered)..."
+                  value={cancelReason}
+                  onChange={(e) => setCancelReason(e.target.value)}
+                  required
+                  autoFocus
+                />
+              </div>
+              <div className="modal-actions">
+                <button type="button" className="btn btn-secondary" onClick={() => setCancelTargetReceipt(null)}>Close</button>
+                <button type="submit" className="btn btn-primary" disabled={submittingCancel} style={{ backgroundColor: '#991b1b', borderColor: '#991b1b' }}>
+                  {submittingCancel ? 'Submitting...' : 'Submit Cancellation Request'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* MODAL: REQUEST FEE REFUND (WITH REASON)                           */}
+      {/* ================================================================= */}
+      {refundTargetReceipt && (
+        <div className="modal-overlay" style={{ zIndex: 1350 }} onClick={() => setRefundTargetReceipt(null)}>
+          <div className="modal-content" style={{ maxWidth: '540px' }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <h2 className="modal-title" style={{ margin: 0, color: '#581c87', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <RotateCcw size={20} /> <span>Request Fee Refund</span>
+              </h2>
+              <button type="button" onClick={() => setRefundTargetReceipt(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)' }}>
+                <X size={20} />
+              </button>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', padding: '12px', backgroundColor: '#faf5ff', border: '1px solid #e9d5ff', borderRadius: '8px', fontSize: '12.5px', marginBottom: '14px' }}>
+              <div><strong>Receipt No:</strong> <span style={{ fontFamily: 'monospace', color: '#581c87' }}>{refundTargetReceipt.receipt_number}</span></div>
+              <div><strong>Original Paid:</strong> <strong>{formatINR(refundTargetReceipt.amount_paid)}</strong></div>
+              <div><strong>Student:</strong> {refundTargetReceipt.student_name}</div>
+              <div><strong>Max Refundable:</strong> <strong style={{ color: '#581c87' }}>{formatINR(refundTargetReceipt.refundable_amount ?? refundTargetReceipt.amount_paid)}</strong></div>
+            </div>
+
+            <div style={{ fontSize: '12px', color: '#581c87', backgroundColor: '#f3e8ff', border: '1px solid #d8b4fe', borderRadius: '6px', padding: '9px 11px', marginBottom: '14px' }}>
+              <strong>Note:</strong> Refund requests are stored permanently in the database and will <strong>only</strong> deduct from student paid balance and revenue reports once approved by a user with <strong>Refund Approval</strong> privilege.
+            </div>
+
+            <form onSubmit={handleRequestRefundSubmit}>
+              <div className="grid-cols-3" style={{ gap: '10px' }}>
+                <div className="form-group">
+                  <label className="form-label">Refund Amount (₹) *</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="1"
+                    max={Number(refundTargetReceipt.refundable_amount ?? refundTargetReceipt.amount_paid ?? 0)}
+                    className="form-control"
+                    value={refundForm.refund_amount}
+                    onChange={(e) => setRefundForm({ ...refundForm, refund_amount: e.target.value })}
+                    required
+                  />
+                </div>
+                <div className="form-group">
+                  <label className="form-label">Refund Mode *</label>
+                  <select className="form-control" value={refundForm.refund_mode} onChange={(e) => setRefundForm({ ...refundForm, refund_mode: e.target.value })}>
+                    <option value="Cash">Cash</option>
+                    <option value="UPI">UPI</option>
+                    <option value="Bank Transfer">Bank Transfer</option>
+                    <option value="Cheque">Cheque</option>
+                    <option value="Card">Card</option>
+                  </select>
+                </div>
+                <div className="form-group">
+                  <label className="form-label">Refund Date *</label>
+                  <input
+                    type="date"
+                    className="form-control"
+                    value={refundForm.refund_date}
+                    onChange={(e) => setRefundForm({ ...refundForm, refund_date: e.target.value })}
+                    required
+                  />
+                </div>
+              </div>
+              <div className="form-group">
+                <label className="form-label">Reason for Refund *</label>
+                <textarea
+                  className="form-control"
+                  rows={3}
+                  placeholder="Enter exact reason for refund (e.g. student discontinued course, excess fee collected)..."
+                  value={refundForm.reason}
+                  onChange={(e) => setRefundForm({ ...refundForm, reason: e.target.value })}
+                  required
+                />
+              </div>
+              <div className="modal-actions">
+                <button type="button" className="btn btn-secondary" onClick={() => setRefundTargetReceipt(null)}>Cancel</button>
+                <button type="submit" className="btn btn-primary" disabled={submittingRefund} style={{ backgroundColor: '#581c87', borderColor: '#581c87' }}>
+                  {submittingRefund ? 'Submitting...' : 'Submit Refund Request'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* MODAL: CONFIRM APPROVAL / REJECTION (CANCEL OR REFUND)            */}
+      {/* ================================================================= */}
+      {reviewModal && (
+        <div className="modal-overlay" style={{ zIndex: 1400 }} onClick={() => setReviewModal(null)}>
+          <div className="modal-content" style={{ maxWidth: '480px' }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <h2 className="modal-title" style={{ margin: 0, color: reviewModal.action === 'approve' ? '#166534' : '#991b1b' }}>
+                {reviewModal.action === 'approve' ? 'Approve' : 'Reject'}{' '}
+                {reviewModal.type === 'cancel' ? 'Payment Cancellation' : 'Fee Refund'}
+              </h2>
+              <button type="button" onClick={() => setReviewModal(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)' }}>
+                <X size={20} />
+              </button>
+            </div>
+
+            <div style={{ padding: '12px', backgroundColor: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '8px', fontSize: '12.5px', marginBottom: '14px' }}>
+              <div><strong>Student:</strong> {reviewModal.item.student_name} ({reviewModal.item.registration_no})</div>
+              {reviewModal.type === 'cancel' ? (
+                <>
+                  <div><strong>Receipt No:</strong> {reviewModal.item.receipt_number}</div>
+                  <div><strong>Amount to Cancel:</strong> <strong style={{ color: '#991b1b' }}>{formatINR(reviewModal.item.amount_paid)}</strong></div>
+                  <div><strong>Reason:</strong> {reviewModal.item.cancellation_reason}</div>
+                </>
+              ) : (
+                <>
+                  <div><strong>Refund Ref:</strong> {reviewModal.item.refund_receipt_number} (Orig: {reviewModal.item.payment_receipt_number})</div>
+                  <div><strong>Refund Amount:</strong> <strong style={{ color: '#581c87' }}>{formatINR(reviewModal.item.refund_amount)}</strong></div>
+                  <div><strong>Reason:</strong> {reviewModal.item.reason}</div>
+                </>
+              )}
+            </div>
+
+            <form onSubmit={handleConfirmReviewAction}>
+              <div className="form-group">
+                <label className="form-label">Approval / Rejection Remarks (Optional)</label>
+                <textarea
+                  className="form-control"
+                  rows={2}
+                  placeholder="Optional remarks saved in audit log..."
+                  value={reviewRemarks}
+                  onChange={(e) => setReviewRemarks(e.target.value)}
+                />
+              </div>
+              <div className="modal-actions">
+                <button type="button" className="btn btn-secondary" onClick={() => setReviewModal(null)}>Cancel</button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={submittingReview}
+                  style={{
+                    backgroundColor: reviewModal.action === 'approve' ? '#166534' : '#991b1b',
+                    borderColor: reviewModal.action === 'approve' ? '#166534' : '#991b1b'
+                  }}
+                >
+                  {submittingReview ? 'Processing...' : (reviewModal.action === 'approve' ? 'Confirm Approval' : 'Confirm Rejection')}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

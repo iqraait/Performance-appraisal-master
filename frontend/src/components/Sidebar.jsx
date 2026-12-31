@@ -171,7 +171,7 @@ export default function Sidebar({ user, onLogout, selectedBranch, setSelectedBra
       id: 'internshipManagement',
       name: 'Internship Management',
       icon: <GraduationCap size={18} />,
-      visible: hasAnyPageAccess(user, ['internship_students', 'internship_fee_structures', 'internship_fee_collection', 'internship_reports']),
+      visible: hasAnyPageAccess(user, ['internship_students', 'internship_fee_structures', 'internship_fee_collection', 'internship_reports', 'internship_cancel_approve', 'internship_refund_approve']),
       children: [
         {
           name: 'Student Profiles',
@@ -200,6 +200,13 @@ export default function Sidebar({ user, onLogout, selectedBranch, setSelectedBra
           icon: <BarChart3 size={18} />,
           isActive: () => location.pathname === '/internship' && currentTab === 'reports',
           visible: hasPageAccess(user, 'internship_reports'),
+        },
+        {
+          name: 'Cancel / Refund Approvals',
+          to: '/internship?tab=approvals',
+          icon: <ShieldCheck size={18} />,
+          isActive: () => location.pathname === '/internship' && currentTab === 'approvals',
+          visible: hasAnyPageAccess(user, ['internship_cancel_approve', 'internship_refund_approve']),
         }
       ]
     },

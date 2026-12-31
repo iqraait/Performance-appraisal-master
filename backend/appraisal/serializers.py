@@ -4,7 +4,7 @@ from .models import (
     Employee, Appraisal, Branch, Department, DepartmentAdmin, TrainingEmployee, TrainingPeriod,
     WhatsAppConfig, EmailConfig, TraineeAssessment,
     IncentivePeriod, DivisionRate, EmployeeLevelConfig, ExperienceLevelConfig, IncentiveRecord,
-    DutyLocation, UserPrivilege, InternshipCourse, InternshipFeeStructure, InternshipStudent, InternshipFeePayment
+    DutyLocation, UserPrivilege, InternshipCourse, InternshipFeeStructure, InternshipStudent, InternshipFeePayment, InternshipFeeRefund
 )
 from django.contrib.auth.models import User
 
@@ -806,6 +806,8 @@ ALL_PRIVILEGE_PAGES = [
     'internship_fee_structures',
     'internship_fee_collection',
     'internship_reports',
+    'internship_cancel_approve',
+    'internship_refund_approve',
     'appraisal_report',
     'incentive_report',
 ]
@@ -870,6 +872,24 @@ class InternshipFeeStructureSerializer(serializers.ModelSerializer):
         return attrs
 
 
+class InternshipFeeRefundSerializer(serializers.ModelSerializer):
+    student_name = serializers.CharField(source='student.student_name', read_only=True)
+    registration_no = serializers.CharField(source='student.registration_no', read_only=True)
+    course_name = serializers.CharField(source='student.course_name', read_only=True)
+    college_name = serializers.CharField(source='student.college_name', read_only=True)
+    mobile = serializers.CharField(source='student.mobile', read_only=True)
+    payment_receipt_number = serializers.CharField(source='payment.receipt_number', read_only=True)
+    payment_amount = serializers.FloatField(source='payment.amount_paid', read_only=True)
+    fee_structure_name = serializers.CharField(source='student.fee_structure.name', read_only=True, default='')
+    requested_by_username = serializers.CharField(source='requested_by.username', read_only=True, default='')
+    approved_by_username = serializers.CharField(source='approved_by.username', read_only=True, default='')
+
+    class Meta:
+        model = InternshipFeeRefund
+        fields = '__all__'
+        read_only_fields = ['refund_receipt_number', 'status', 'requested_by', 'requested_at', 'approved_by', 'approved_at', 'approval_remarks']
+
+
 class InternshipFeePaymentSerializer(serializers.ModelSerializer):
     student_name = serializers.CharField(source='student.student_name', read_only=True)
     registration_no = serializers.CharField(source='student.registration_no', read_only=True)
@@ -879,18 +899,63 @@ class InternshipFeePaymentSerializer(serializers.ModelSerializer):
     duration = serializers.CharField(source='student.duration', read_only=True)
     fee_structure_name = serializers.CharField(source='fee_structure.name', read_only=True, default='')
     collected_by_username = serializers.CharField(source='collected_by.username', read_only=True, default='')
+    cancellation_requested_by_username = serializers.CharField(source='cancellation_requested_by.username', read_only=True, default='')
+    cancellation_approved_by_username = serializers.CharField(source='cancellation_approved_by.username', read_only=True, default='')
+    approved_refunded_amount = serializers.SerializerMethodField()
+    pending_refund_amount = serializers.SerializerMethodField()
+    refundable_amount = serializers.SerializerMethodField()
+    net_amount = serializers.SerializerMethodField()
 
     class Meta:
         model = InternshipFeePayment
         fields = '__all__'
-        read_only_fields = ['receipt_number', 'collected_by', 'created_at']
+        read_only_fields = [
+            'receipt_number', 'collected_by', 'created_at',
+            'cancellation_status', 'cancellation_reason',
+            'cancellation_requested_by', 'cancellation_requested_at',
+            'cancellation_approved_by', 'cancellation_approved_at',
+            'cancellation_approval_remarks'
+        ]
+
+    def get_approved_refunded_amount(self, obj):
+        return round(sum(float(r.refund_amount or 0) for r in obj.refunds.all() if r.status == 'Approved'), 2)
+
+    def get_pending_refund_amount(self, obj):
+        return round(sum(float(r.refund_amount or 0) for r in obj.refunds.all() if r.status == 'Pending'), 2)
+
+    def get_refundable_amount(self, obj):
+        if obj.cancellation_status == 'Approved':
+            return 0.0
+        already = sum(float(r.refund_amount or 0) for r in obj.refunds.all() if r.status in ('Approved', 'Pending'))
+        return round(max(0.0, float(obj.amount_paid or 0) - already), 2)
+
+    def get_net_amount(self, obj):
+        if obj.cancellation_status == 'Approved':
+            return 0.0
+        approved_ref = self.get_approved_refunded_amount(obj)
+        return round(max(0.0, float(obj.amount_paid or 0) - approved_ref), 2)
 
 
 def compute_student_fee_summary(student):
     fs = student.fee_structure
     total_fee = round(float(fs.total_fee or 0.0), 2) if fs else 0.0
-    payments = list(student.payments.all().order_by('payment_date', 'id'))
-    total_paid = round(sum(float(p.amount_paid or 0.0) for p in payments), 2)
+    all_payments = list(student.payments.all().order_by('payment_date', 'id'))
+    all_refunds = list(student.refunds.all().order_by('refund_date', 'id'))
+
+    # Only APPROVED cancellations are excluded from student paid amount
+    active_payments = [p for p in all_payments if p.cancellation_status != 'Approved']
+    cancelled_payments = [p for p in all_payments if p.cancellation_status == 'Approved']
+    pending_cancel_count = sum(1 for p in all_payments if p.cancellation_status == 'Pending')
+
+    gross_paid = round(sum(float(p.amount_paid or 0.0) for p in active_payments), 2)
+    cancelled_amount = round(sum(float(p.amount_paid or 0.0) for p in cancelled_payments), 2)
+
+    # Only APPROVED refunds reduce effective paid amount
+    approved_refunds = [r for r in all_refunds if r.status == 'Approved']
+    pending_refund_count = sum(1 for r in all_refunds if r.status == 'Pending')
+    total_refunded = round(sum(float(r.refund_amount or 0.0) for r in approved_refunds), 2)
+
+    total_paid = round(max(0.0, gross_paid - total_refunded), 2)
     balance_fee = round(max(0.0, total_fee - total_paid), 2)
 
     doj = student.date_of_joining or datetime.date.today()
@@ -954,6 +1019,9 @@ def compute_student_fee_summary(student):
 
     return {
         'total_fee': total_fee,
+        'gross_paid': gross_paid,
+        'total_refunded': total_refunded,
+        'cancelled_amount': cancelled_amount,
         'total_paid': total_paid,
         'balance_fee': balance_fee,
         'fee_status': fee_status,
@@ -961,24 +1029,38 @@ def compute_student_fee_summary(student):
         'is_overdue': overdue_count > 0,
         'overdue_installments_count': overdue_count,
         'overdue_amount': overdue_amount,
+        'pending_cancel_count': pending_cancel_count,
+        'pending_refund_count': pending_refund_count,
         'next_due_date': next_due_date,
         'installment_schedule': schedule,
-        'payments_count': len(payments),
-        'last_payment_date': payments[-1].payment_date.isoformat() if payments else None,
+        'payments_count': len(active_payments),
+        'last_payment_date': active_payments[-1].payment_date.isoformat() if active_payments else None,
     }
 
 
 class InternshipStudentSerializer(serializers.ModelSerializer):
     branch = AutoCreateBranchField(slug_field='name', queryset=Branch.objects.all(), required=False, allow_null=True)
     fee_structure_name = serializers.CharField(source='fee_structure.name', read_only=True, default='')
+    fee_structure_duration = serializers.CharField(source='fee_structure.duration', read_only=True, default='')
+    fee_structure_total_fee = serializers.FloatField(source='fee_structure.total_fee', read_only=True, default=0.0)
     fee_structure_detail = InternshipFeeStructureSerializer(source='fee_structure', read_only=True)
+    photo_url = serializers.SerializerMethodField()
     fee_summary = serializers.SerializerMethodField()
     payments = InternshipFeePaymentSerializer(many=True, read_only=True)
+    refunds = InternshipFeeRefundSerializer(many=True, read_only=True)
 
     class Meta:
         model = InternshipStudent
         fields = '__all__'
         read_only_fields = ['registration_no', 'created_at', 'updated_at']
+
+    def get_photo_url(self, obj):
+        if obj.photo:
+            try:
+                return obj.photo.url
+            except Exception:
+                return ''
+        return ''
 
     def get_fee_summary(self, obj):
         return compute_student_fee_summary(obj)

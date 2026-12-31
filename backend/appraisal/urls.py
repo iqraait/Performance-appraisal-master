@@ -34,6 +34,7 @@ from .views import (
     InternshipFeeStructureViewSet,
     InternshipStudentViewSet,
     InternshipFeePaymentViewSet,
+    InternshipFeeRefundViewSet,
     InternshipReportsView,
     InternshipReportExportView
 )
@@ -56,6 +57,7 @@ router.register(r'internship/courses', InternshipCourseViewSet, basename='intern
 router.register(r'internship/fee-structures', InternshipFeeStructureViewSet, basename='internship-fee-structure')
 router.register(r'internship/students', InternshipStudentViewSet, basename='internship-student')
 router.register(r'internship/payments', InternshipFeePaymentViewSet, basename='internship-payment')
+router.register(r'internship/refunds', InternshipFeeRefundViewSet, basename='internship-refund')
 
 urlpatterns = [
     path('auth/login/', CustomAuthToken.as_view(), name='login'),

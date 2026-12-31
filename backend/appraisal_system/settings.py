@@ -134,6 +134,10 @@ STATIC_URL = "/static/"
 STATICFILES_DIRS = [BASE_DIR / "static"]
 STATIC_ROOT = BASE_DIR / "staticfiles"
 
+# Media files (student photos, etc.)
+MEDIA_URL = "/media/"
+MEDIA_ROOT = BASE_DIR / "media"
+
 # CORS — local development allows Vite, production uses explicit origins
 CORS_ALLOW_ALL_ORIGINS = DEBUG
 DEFAULT_CORS_ORIGINS = "http://172.16.21.161:5173,http://localhost:5173,http://127.0.0.1:5173"

@@ -685,6 +685,7 @@ class InternshipStudent(models.Model):
     )
     duration = models.CharField(max_length=100)
     has_photo = models.BooleanField(default=False, help_text="Whether student photo is submitted (Yes/No)")
+    photo = models.FileField(upload_to='internship_photos/', null=True, blank=True, help_text="Uploaded student profile photo")
     branch = models.ForeignKey(Branch, on_delete=models.SET_NULL, null=True, blank=True, related_name='internship_students')
     status = models.CharField(max_length=30, choices=STATUS_CHOICES, default='Active')
     remarks = models.TextField(blank=True, default='')
@@ -695,6 +696,8 @@ class InternshipStudent(models.Model):
         ordering = ['-created_at', '-id']
 
     def save(self, *args, **kwargs):
+        if self.photo:
+            self.has_photo = True
         if not self.registration_no:
             year = (self.date_of_joining or datetime.date.today()).year
             prefix = f"INT-{year}-"
@@ -735,6 +738,20 @@ class InternshipFeePayment(models.Model):
     reference_number = models.CharField(max_length=100, blank=True, default='')
     remarks = models.TextField(blank=True, default='')
     collected_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
+    # Cancellation workflow (saved permanently in DB; affects balances/reports ONLY when Approved)
+    CANCELLATION_STATUS_CHOICES = [
+        ('None', 'None'),
+        ('Pending', 'Pending Approval'),
+        ('Approved', 'Approved (Cancelled)'),
+        ('Rejected', 'Rejected'),
+    ]
+    cancellation_status = models.CharField(max_length=20, choices=CANCELLATION_STATUS_CHOICES, default='None')
+    cancellation_reason = models.TextField(blank=True, default='')
+    cancellation_requested_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='internship_cancel_requests')
+    cancellation_requested_at = models.DateTimeField(null=True, blank=True)
+    cancellation_approved_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='internship_cancel_approvals')
+    cancellation_approved_at = models.DateTimeField(null=True, blank=True)
+    cancellation_approval_remarks = models.TextField(blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -760,6 +777,52 @@ class InternshipFeePayment(models.Model):
 
     def __str__(self):
         return f"{self.receipt_number} - {self.student.student_name}: ₹{self.amount_paid}"
+
+
+class InternshipFeeRefund(models.Model):
+    STATUS_CHOICES = [
+        ('Pending', 'Pending Approval'),
+        ('Approved', 'Approved'),
+        ('Rejected', 'Rejected'),
+    ]
+
+    refund_receipt_number = models.CharField(max_length=60, unique=True, blank=True)
+    student = models.ForeignKey(InternshipStudent, on_delete=models.CASCADE, related_name='refunds')
+    payment = models.ForeignKey(InternshipFeePayment, on_delete=models.CASCADE, related_name='refunds')
+    refund_amount = models.FloatField()
+    refund_date = models.DateField(default=datetime.date.today)
+    refund_mode = models.CharField(max_length=30, choices=InternshipFeePayment.PAYMENT_MODES, default='Cash')
+    reason = models.TextField()
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='Pending')
+    requested_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='internship_refund_requests')
+    requested_at = models.DateTimeField(auto_now_add=True)
+    approved_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='internship_refund_approvals')
+    approved_at = models.DateTimeField(null=True, blank=True)
+    approval_remarks = models.TextField(blank=True, default='')
+
+    class Meta:
+        ordering = ['-requested_at', '-id']
+
+    def save(self, *args, **kwargs):
+        if not self.refund_receipt_number:
+            year = (self.refund_date or datetime.date.today()).year
+            prefix = f"IQR-REF-{year}-"
+            last = InternshipFeeRefund.objects.filter(refund_receipt_number__startswith=prefix).order_by('-id').first()
+            next_num = 1
+            if last and last.refund_receipt_number:
+                try:
+                    next_num = int(last.refund_receipt_number.split('-')[-1]) + 1
+                except ValueError:
+                    next_num = InternshipFeeRefund.objects.count() + 1
+            candidate = f"{prefix}{next_num:05d}"
+            while InternshipFeeRefund.objects.filter(refund_receipt_number=candidate).exists():
+                next_num += 1
+                candidate = f"{prefix}{next_num:05d}"
+            self.refund_receipt_number = candidate
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.refund_receipt_number} - {self.student.student_name}: ₹{self.refund_amount} [{self.status}]"
 
 
 

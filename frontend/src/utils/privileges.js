@@ -15,6 +15,8 @@ export const ALL_PRIVILEGE_PAGES = [
   'internship_fee_structures',
   'internship_fee_collection',
   'internship_reports',
+  'internship_cancel_approve',
+  'internship_refund_approve',
   'appraisal_report',
   'incentive_report',
 ];
@@ -34,6 +36,8 @@ export const PAGE_ROUTES = {
   internship_fee_structures: '/internship?tab=fee-structures',
   internship_fee_collection: '/internship?tab=fee-collection',
   internship_reports: '/internship?tab=reports',
+  internship_cancel_approve: '/internship?tab=approvals',
+  internship_refund_approve: '/internship?tab=approvals',
   appraisal_report: '/reports',
   incentive_report: '/reports?tab=incentives',
 };
@@ -76,6 +80,8 @@ export function hasPageAccess(user, pageKey) {
     case 'internship_fee_collection':
     case 'internship_reports':
       return isSuperOrStaff;
+    case 'internship_cancel_approve':
+    case 'internship_refund_approve':
     case 'user_privileges':
       return Boolean(user.is_superuser || user.role === 'superuser');
     default:

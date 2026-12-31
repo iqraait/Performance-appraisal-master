@@ -16,6 +16,7 @@ from rest_framework import viewsets, status, permissions
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.decorators import action
+from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from rest_framework.authtoken.models import Token
 from rest_framework.authtoken.views import ObtainAuthToken
 
@@ -24,7 +25,7 @@ from .models import (
     WhatsAppConfig, EmailConfig, TraineeAssessment,
     IncentivePeriod, DivisionRate, EmployeeLevelConfig, ExperienceLevelConfig, IncentiveRecord,
     DutyLocation, round_incentive_amount,
-    UserPrivilege, InternshipCourse, InternshipFeeStructure, InternshipStudent, InternshipFeePayment
+    UserPrivilege, InternshipCourse, InternshipFeeStructure, InternshipStudent, InternshipFeePayment, InternshipFeeRefund
 )
 from .serializers import (
     EmployeeSerializer, AppraisalSerializer, UserSerializer, 
@@ -35,7 +36,7 @@ from .serializers import (
     DutyLocationSerializer, get_authority_department_for_name, can_user_approve_appraisal,
     ALL_PRIVILEGE_PAGES, UserPrivilegeSerializer, InternshipCourseSerializer,
     InternshipFeeStructureSerializer, InternshipStudentSerializer, InternshipFeePaymentSerializer,
-    compute_student_fee_summary
+    InternshipFeeRefundSerializer, compute_student_fee_summary
 )
 from .whatsapp_service import (
     send_trainee_assessment_reminder, check_and_send_all_due_reminders,
@@ -4421,7 +4422,9 @@ PRIVILEGE_CATALOG = [
             {'key': 'internship_students', 'label': 'Student Registration & Profiles'},
             {'key': 'internship_fee_structures', 'label': 'Fee Structures'},
             {'key': 'internship_fee_collection', 'label': 'Fee Collection & Receipts'},
-            {'key': 'internship_reports', 'label': 'Internship & Revenue Reports'}
+            {'key': 'internship_reports', 'label': 'Internship & Revenue Reports'},
+            {'key': 'internship_cancel_approve', 'label': 'Cancel Payment Approval'},
+            {'key': 'internship_refund_approve', 'label': 'Refund Approval'}
         ]
     },
     {
@@ -4679,10 +4682,20 @@ def filter_internship_students(qs, params):
     return qs
 
 
+def can_approve_internship_action(user, priv_key):
+    if not user or not user.is_authenticated:
+        return False
+    if user.is_superuser:
+        return True
+    priv = get_user_privileges_payload(user)
+    return bool(priv.get('is_custom') and priv_key in priv.get('allowed_pages', []))
+
+
 class InternshipStudentViewSet(viewsets.ModelViewSet):
-    queryset = InternshipStudent.objects.all().select_related('fee_structure', 'branch').prefetch_related('payments').order_by('-created_at', '-id')
+    queryset = InternshipStudent.objects.all().select_related('fee_structure', 'branch').prefetch_related('payments', 'payments__refunds', 'refunds').order_by('-created_at', '-id')
     serializer_class = InternshipStudentSerializer
     permission_classes = [IsAdminUserOrReadOnly]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
 
     def get_queryset(self):
         return filter_internship_students(super().get_queryset(), self.request.query_params)
@@ -4730,7 +4743,9 @@ class InternshipStudentViewSet(viewsets.ModelViewSet):
 
 
 class InternshipFeePaymentViewSet(viewsets.ModelViewSet):
-    queryset = InternshipFeePayment.objects.all().select_related('student', 'fee_structure', 'collected_by').order_by('-payment_date', '-id')
+    queryset = InternshipFeePayment.objects.all().select_related(
+        'student', 'fee_structure', 'collected_by', 'cancellation_requested_by', 'cancellation_approved_by'
+    ).prefetch_related('refunds').order_by('-payment_date', '-id')
     serializer_class = InternshipFeePaymentSerializer
     permission_classes = [IsAdminUserOrReadOnly]
 
@@ -4744,6 +4759,7 @@ class InternshipFeePaymentViewSet(viewsets.ModelViewSet):
         college = (params.get('college_name') or '').strip()
         fee_structure_id = (params.get('fee_structure') or '').strip()
         payment_mode = (params.get('payment_mode') or '').strip()
+        cancel_status = (params.get('cancellation_status') or '').strip()
         search = (params.get('search') or '').strip()
 
         if student_id and student_id.isdigit():
@@ -4760,6 +4776,11 @@ class InternshipFeePaymentViewSet(viewsets.ModelViewSet):
             qs = qs.filter(Q(fee_structure_id=int(fee_structure_id)) | Q(student__fee_structure_id=int(fee_structure_id)))
         if payment_mode and payment_mode.lower() != 'all':
             qs = qs.filter(payment_mode__iexact=payment_mode)
+        if cancel_status and cancel_status.lower() != 'all':
+            if cancel_status.lower() == 'any_request':
+                qs = qs.exclude(cancellation_status='None')
+            else:
+                qs = qs.filter(cancellation_status__iexact=cancel_status)
         if search:
             qs = qs.filter(
                 Q(receipt_number__icontains=search) |
@@ -4814,6 +4835,178 @@ class InternshipFeePaymentViewSet(viewsets.ModelViewSet):
             'student': updated_student,
         }, status=status.HTTP_201_CREATED)
 
+    @action(detail=True, methods=['post'], url_path='request-cancel')
+    def request_cancel(self, request, pk=None):
+        payment = self.get_object()
+        reason = (request.data.get('reason') or '').strip()
+        if not reason:
+            return Response({"error": "Please provide a reason for cancelling this payment."}, status=status.HTTP_400_BAD_REQUEST)
+        if payment.cancellation_status == 'Approved':
+            return Response({"error": "This payment is already cancelled."}, status=status.HTTP_400_BAD_REQUEST)
+        if payment.cancellation_status == 'Pending':
+            return Response({"error": "A cancellation request is already pending approval for this receipt."}, status=status.HTTP_400_BAD_REQUEST)
+
+        payment.cancellation_status = 'Pending'
+        payment.cancellation_reason = reason
+        payment.cancellation_requested_by = request.user
+        payment.cancellation_requested_at = timezone.now()
+        payment.cancellation_approved_by = None
+        payment.cancellation_approved_at = None
+        payment.cancellation_approval_remarks = ''
+        payment.save()
+
+        return Response({
+            'message': f"Cancellation request submitted for receipt {payment.receipt_number}. Awaiting Cancel Approval.",
+            'receipt': InternshipFeePaymentSerializer(payment).data,
+            'student': InternshipStudentSerializer(payment.student).data,
+        }, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='review-cancel')
+    def review_cancel(self, request, pk=None):
+        if not can_approve_internship_action(request.user, 'internship_cancel_approve'):
+            return Response({"error": "You do not have Cancel Payment Approval privilege."}, status=status.HTTP_403_FORBIDDEN)
+
+        payment = self.get_object()
+        decision = (request.data.get('action') or '').strip().lower()
+        remarks = (request.data.get('remarks') or '').strip()
+        if decision not in ('approve', 'reject'):
+            return Response({"error": "Action must be 'approve' or 'reject'."}, status=status.HTTP_400_BAD_REQUEST)
+        if payment.cancellation_status != 'Pending':
+            return Response({"error": f"This receipt has no pending cancellation request (status: {payment.cancellation_status})."}, status=status.HTTP_400_BAD_REQUEST)
+
+        payment.cancellation_status = 'Approved' if decision == 'approve' else 'Rejected'
+        payment.cancellation_approved_by = request.user
+        payment.cancellation_approved_at = timezone.now()
+        payment.cancellation_approval_remarks = remarks
+        payment.save()
+
+        msg = (
+            f"Cancellation APPROVED for receipt {payment.receipt_number}. Student balance and reports have been updated."
+            if decision == 'approve'
+            else f"Cancellation request REJECTED for receipt {payment.receipt_number}. Payment remains active."
+        )
+        return Response({
+            'message': msg,
+            'receipt': InternshipFeePaymentSerializer(payment).data,
+            'student': InternshipStudentSerializer(payment.student).data,
+        }, status=status.HTTP_200_OK)
+
+
+class InternshipFeeRefundViewSet(viewsets.ModelViewSet):
+    queryset = InternshipFeeRefund.objects.all().select_related(
+        'student', 'payment', 'requested_by', 'approved_by'
+    ).order_by('-requested_at', '-id')
+    serializer_class = InternshipFeeRefundSerializer
+    permission_classes = [IsAdminUserOrReadOnly]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        params = self.request.query_params
+        status_param = (params.get('status') or '').strip()
+        student_id = (params.get('student') or '').strip()
+        payment_id = (params.get('payment') or '').strip()
+        date_from = (params.get('date_from') or '').strip()
+        date_to = (params.get('date_to') or '').strip()
+        search = (params.get('search') or '').strip()
+
+        if status_param and status_param.lower() != 'all':
+            qs = qs.filter(status__iexact=status_param)
+        if student_id and student_id.isdigit():
+            qs = qs.filter(student_id=int(student_id))
+        if payment_id and payment_id.isdigit():
+            qs = qs.filter(payment_id=int(payment_id))
+        if date_from:
+            qs = qs.filter(refund_date__gte=date_from)
+        if date_to:
+            qs = qs.filter(refund_date__lte=date_to)
+        if search:
+            qs = qs.filter(
+                Q(refund_receipt_number__icontains=search) |
+                Q(payment__receipt_number__icontains=search) |
+                Q(student__student_name__icontains=search) |
+                Q(student__registration_no__icontains=search)
+            )
+        return qs
+
+    def create(self, request, *args, **kwargs):
+        payment_id = request.data.get('payment')
+        reason = (request.data.get('reason') or '').strip()
+        refund_mode = (request.data.get('refund_mode') or 'Cash').strip()
+        try:
+            refund_amount = float(request.data.get('refund_amount') or 0)
+        except (TypeError, ValueError):
+            return Response({"error": "Valid refund amount is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if refund_amount <= 0:
+            return Response({"error": "Refund amount must be greater than 0."}, status=status.HTTP_400_BAD_REQUEST)
+        if not reason:
+            return Response({"error": "Please enter a reason for the refund request."}, status=status.HTTP_400_BAD_REQUEST)
+
+        payment = InternshipFeePayment.objects.select_related('student').prefetch_related('refunds').filter(id=payment_id).first()
+        if not payment:
+            return Response({"error": "Original payment receipt not found."}, status=status.HTTP_404_NOT_FOUND)
+        if payment.cancellation_status == 'Approved':
+            return Response({"error": "Cannot request refund on a cancelled payment."}, status=status.HTTP_400_BAD_REQUEST)
+
+        already_claimed = sum(float(r.refund_amount or 0) for r in payment.refunds.all() if r.status in ('Approved', 'Pending'))
+        refundable = round(max(0.0, float(payment.amount_paid or 0) - already_claimed), 2)
+        if refund_amount > refundable + 0.01:
+            return Response({"error": f"Refund amount (₹{refund_amount}) exceeds remaining refundable amount (₹{refundable}) on receipt {payment.receipt_number}."}, status=status.HTTP_400_BAD_REQUEST)
+
+        refund_date_raw = request.data.get('refund_date')
+        refund_date = datetime.date.today()
+        if refund_date_raw:
+            try:
+                refund_date = datetime.date.fromisoformat(str(refund_date_raw).strip()[:10])
+            except ValueError:
+                refund_date = datetime.date.today()
+
+        refund = InternshipFeeRefund.objects.create(
+            student=payment.student,
+            payment=payment,
+            refund_amount=round(refund_amount, 2),
+            refund_date=refund_date,
+            refund_mode=refund_mode,
+            reason=reason,
+            status='Pending',
+            requested_by=request.user
+        )
+        return Response({
+            'message': f"Refund request {refund.refund_receipt_number} submitted for ₹{refund.refund_amount}. Awaiting Refund Approval.",
+            'refund': InternshipFeeRefundSerializer(refund).data,
+            'student': InternshipStudentSerializer(payment.student).data,
+        }, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'], url_path='review')
+    def review(self, request, pk=None):
+        if not can_approve_internship_action(request.user, 'internship_refund_approve'):
+            return Response({"error": "You do not have Refund Approval privilege."}, status=status.HTTP_403_FORBIDDEN)
+
+        refund = self.get_object()
+        decision = (request.data.get('action') or '').strip().lower()
+        remarks = (request.data.get('remarks') or '').strip()
+        if decision not in ('approve', 'reject'):
+            return Response({"error": "Action must be 'approve' or 'reject'."}, status=status.HTTP_400_BAD_REQUEST)
+        if refund.status != 'Pending':
+            return Response({"error": f"Refund request is already {refund.status}."}, status=status.HTTP_400_BAD_REQUEST)
+
+        refund.status = 'Approved' if decision == 'approve' else 'Rejected'
+        refund.approved_by = request.user
+        refund.approved_at = timezone.now()
+        refund.approval_remarks = remarks
+        refund.save()
+
+        msg = (
+            f"Refund {refund.refund_receipt_number} (₹{refund.refund_amount}) APPROVED. Student balance and revenue reports updated."
+            if decision == 'approve'
+            else f"Refund {refund.refund_receipt_number} REJECTED."
+        )
+        return Response({
+            'message': msg,
+            'refund': InternshipFeeRefundSerializer(refund).data,
+            'student': InternshipStudentSerializer(refund.student).data,
+        }, status=status.HTTP_200_OK)
+
 
 class InternshipReportsView(APIView):
     permission_classes = [IsAdminUserOrReadOnly]
@@ -4821,7 +5014,7 @@ class InternshipReportsView(APIView):
     def get(self, request):
         params = request.query_params
         students_qs = filter_internship_students(
-            InternshipStudent.objects.all().select_related('fee_structure', 'branch').prefetch_related('payments').order_by('-date_of_joining', 'student_name'),
+            InternshipStudent.objects.all().select_related('fee_structure', 'branch').prefetch_related('payments', 'payments__refunds', 'refunds').order_by('-date_of_joining', 'student_name'),
             params
         )
         fee_status_filter = (params.get('fee_status') or '').strip().lower()
@@ -4829,6 +5022,7 @@ class InternshipReportsView(APIView):
         student_rows = []
         total_fees_sum = 0.0
         total_paid_sum = 0.0
+        total_refunded_sum = 0.0
         total_balance_sum = 0.0
         overdue_students_count = 0
         paid_students_count = 0
@@ -4847,6 +5041,7 @@ class InternshipReportsView(APIView):
 
             total_fees_sum += summary['total_fee']
             total_paid_sum += summary['total_paid']
+            total_refunded_sum += summary['total_refunded']
             total_balance_sum += summary['balance_fee']
             if summary['is_overdue']:
                 overdue_students_count += 1
@@ -4863,14 +5058,22 @@ class InternshipReportsView(APIView):
                 'date_of_joining': stu.date_of_joining.isoformat() if stu.date_of_joining else '',
                 'duration': stu.duration,
                 'has_photo': stu.has_photo,
+                'photo_url': stu.photo.url if stu.photo else '',
                 'status': stu.status,
                 'fee_structure_id': stu.fee_structure_id,
                 'fee_structure_name': stu.fee_structure.name if stu.fee_structure else 'Not Assigned',
+                'fee_structure_duration': stu.fee_structure.duration if stu.fee_structure else '',
                 **summary,
             })
 
-        # Revenue Report (receipts filtered by date range & common filters)
-        payments_qs = InternshipFeePayment.objects.all().select_related('student', 'fee_structure', 'collected_by').order_by('-payment_date', '-id')
+        # Revenue Report (receipts & refunds filtered by date range & common filters)
+        payments_qs = InternshipFeePayment.objects.all().select_related(
+            'student', 'fee_structure', 'collected_by', 'cancellation_requested_by', 'cancellation_approved_by'
+        ).prefetch_related('refunds').order_by('-payment_date', '-id')
+        refunds_qs = InternshipFeeRefund.objects.all().select_related(
+            'student', 'payment', 'requested_by', 'approved_by'
+        ).order_by('-refund_date', '-id')
+
         date_from = (params.get('date_from') or '').strip()
         date_to = (params.get('date_to') or '').strip()
         payment_mode = (params.get('payment_mode') or '').strip()
@@ -4883,20 +5086,28 @@ class InternshipReportsView(APIView):
 
         if date_from:
             payments_qs = payments_qs.filter(payment_date__gte=date_from)
+            refunds_qs = refunds_qs.filter(refund_date__gte=date_from)
         if date_to:
             payments_qs = payments_qs.filter(payment_date__lte=date_to)
+            refunds_qs = refunds_qs.filter(refund_date__lte=date_to)
         if payment_mode and payment_mode.lower() != 'all':
             payments_qs = payments_qs.filter(payment_mode__iexact=payment_mode)
+            refunds_qs = refunds_qs.filter(refund_mode__iexact=payment_mode)
         if course:
             payments_qs = payments_qs.filter(student__course_name__iexact=course)
+            refunds_qs = refunds_qs.filter(student__course_name__iexact=course)
         if college:
             payments_qs = payments_qs.filter(student__college_name__icontains=college)
+            refunds_qs = refunds_qs.filter(student__college_name__icontains=college)
         if fee_structure_id and fee_structure_id.isdigit():
             payments_qs = payments_qs.filter(Q(fee_structure_id=int(fee_structure_id)) | Q(student__fee_structure_id=int(fee_structure_id)))
+            refunds_qs = refunds_qs.filter(student__fee_structure_id=int(fee_structure_id))
         if duration:
             payments_qs = payments_qs.filter(student__duration__iexact=duration)
+            refunds_qs = refunds_qs.filter(student__duration__iexact=duration)
         if branch_param:
             payments_qs = payments_qs.filter(Q(student__branch__name__iexact=branch_param) | Q(student__branch__isnull=True))
+            refunds_qs = refunds_qs.filter(Q(student__branch__name__iexact=branch_param) | Q(student__branch__isnull=True))
         if search:
             payments_qs = payments_qs.filter(
                 Q(receipt_number__icontains=search) |
@@ -4904,40 +5115,72 @@ class InternshipReportsView(APIView):
                 Q(student__registration_no__icontains=search) |
                 Q(student__mobile__icontains=search)
             )
+            refunds_qs = refunds_qs.filter(
+                Q(refund_receipt_number__icontains=search) |
+                Q(payment__receipt_number__icontains=search) |
+                Q(student__student_name__icontains=search) |
+                Q(student__registration_no__icontains=search)
+            )
 
         receipts_serialized = InternshipFeePaymentSerializer(payments_qs, many=True).data
-        revenue_total = round(sum(float(r['amount_paid'] or 0) for r in receipts_serialized), 2)
+        refunds_serialized = InternshipFeeRefundSerializer(refunds_qs, many=True).data
+
+        # Only non-approved-cancelled receipts count toward gross collected; subtract approved refunds for net revenue!
+        active_receipts = [r for r in receipts_serialized if r.get('cancellation_status') != 'Approved']
+        cancelled_receipts = [r for r in receipts_serialized if r.get('cancellation_status') == 'Approved']
+        approved_refunds = [rf for rf in refunds_serialized if rf.get('status') == 'Approved']
+
+        gross_collected = round(sum(float(r['amount_paid'] or 0) for r in active_receipts), 2)
+        cancelled_total = round(sum(float(r['amount_paid'] or 0) for r in cancelled_receipts), 2)
+        approved_refunds_total = round(sum(float(rf['refund_amount'] or 0) for rf in approved_refunds), 2)
+        net_revenue_total = round(max(0.0, gross_collected - approved_refunds_total), 2)
 
         by_mode = {}
         by_course = {}
         by_structure = {}
-        for r in receipts_serialized:
+        for r in active_receipts:
+            eff_amt = float(r.get('net_amount', r['amount_paid']) or 0)
             m = r['payment_mode'] or 'Cash'
-            by_mode[m] = round(by_mode.get(m, 0.0) + float(r['amount_paid'] or 0), 2)
+            by_mode[m] = round(by_mode.get(m, 0.0) + eff_amt, 2)
             c = r['course_name'] or 'Unassigned'
-            by_course[c] = round(by_course.get(c, 0.0) + float(r['amount_paid'] or 0), 2)
+            by_course[c] = round(by_course.get(c, 0.0) + eff_amt, 2)
             fsn = r['fee_structure_name'] or 'Unassigned'
-            by_structure[fsn] = round(by_structure.get(fsn, 0.0) + float(r['amount_paid'] or 0), 2)
+            by_structure[fsn] = round(by_structure.get(fsn, 0.0) + eff_amt, 2)
+
+        pending_cancellations_count = InternshipFeePayment.objects.filter(cancellation_status='Pending').count()
+        pending_refunds_count = InternshipFeeRefund.objects.filter(status='Pending').count()
 
         return Response({
             'summary': {
                 'total_students': len(student_rows),
                 'total_fees': round(total_fees_sum, 2),
                 'total_fee_paid': round(total_paid_sum, 2),
+                'total_refunded': round(total_refunded_sum, 2),
                 'total_balance': round(total_balance_sum, 2),
                 'overdue_students_count': overdue_students_count,
                 'paid_students_count': paid_students_count,
-                'revenue_total': revenue_total,
-                'receipts_count': len(receipts_serialized),
+                'gross_collected': gross_collected,
+                'cancelled_total': cancelled_total,
+                'approved_refunds_total': approved_refunds_total,
+                'revenue_total': net_revenue_total,
+                'receipts_count': len(active_receipts),
+                'cancelled_count': len(cancelled_receipts),
+                'approved_refunds_count': len(approved_refunds),
+                'pending_cancellations_count': pending_cancellations_count,
+                'pending_refunds_count': pending_refunds_count,
             },
             'students': student_rows,
             'revenue': {
-                'total_collected': revenue_total,
-                'receipts_count': len(receipts_serialized),
+                'gross_collected': gross_collected,
+                'cancelled_total': cancelled_total,
+                'approved_refunds_total': approved_refunds_total,
+                'total_collected': net_revenue_total,
+                'receipts_count': len(active_receipts),
                 'by_payment_mode': [{'label': k, 'amount': v} for k, v in sorted(by_mode.items(), key=lambda x: -x[1])],
                 'by_course': [{'label': k, 'amount': v} for k, v in sorted(by_course.items(), key=lambda x: -x[1])],
                 'by_fee_structure': [{'label': k, 'amount': v} for k, v in sorted(by_structure.items(), key=lambda x: -x[1])],
                 'receipts': receipts_serialized,
+                'refunds': refunds_serialized,
             }
         })
 
@@ -4960,15 +5203,24 @@ class InternshipReportExportView(APIView):
             headers = [
                 "Receipt Number", "Payment Date", "Reg No", "Student Name", "Mobile",
                 "Course", "College", "Fee Structure", "Installment", "Payment Mode",
-                "Reference No", "Amount Paid (INR)", "Collected By", "Remarks"
+                "Reference No", "Gross Paid (INR)", "Approved Refund (INR)", "Net Revenue (INR)",
+                "Receipt Status", "Cancel Reason", "Collected By", "Remarks"
             ]
             for col_i, h in enumerate(headers, 1):
                 cell = ws.cell(row=1, column=col_i, value=h)
                 cell.font = header_font
                 cell.fill = header_fill
             row_i = 2
-            total_rev = 0.0
+            tot_gross = 0.0
+            tot_ref = 0.0
+            tot_net = 0.0
             for r in payload['revenue']['receipts']:
+                is_cancelled = r.get('cancellation_status') == 'Approved'
+                status_label = 'Cancelled' if is_cancelled else ('Cancel Pending' if r.get('cancellation_status') == 'Pending' else 'Active')
+                gross_val = 0.0 if is_cancelled else float(r['amount_paid'] or 0)
+                ref_val = float(r.get('approved_refunded_amount') or 0)
+                net_val = float(r.get('net_amount') or 0)
+
                 ws.cell(row=row_i, column=1, value=r['receipt_number'])
                 ws.cell(row=row_i, column=2, value=r['payment_date'])
                 ws.cell(row=row_i, column=3, value=r['registration_no'])
@@ -4981,19 +5233,27 @@ class InternshipReportExportView(APIView):
                 ws.cell(row=row_i, column=10, value=r['payment_mode'])
                 ws.cell(row=row_i, column=11, value=r['reference_number'])
                 ws.cell(row=row_i, column=12, value=r['amount_paid'])
-                ws.cell(row=row_i, column=13, value=r['collected_by_username'])
-                ws.cell(row=row_i, column=14, value=r['remarks'])
-                total_rev += float(r['amount_paid'] or 0)
+                ws.cell(row=row_i, column=13, value=ref_val)
+                ws.cell(row=row_i, column=14, value=net_val)
+                ws.cell(row=row_i, column=15, value=status_label)
+                ws.cell(row=row_i, column=16, value=r.get('cancellation_reason') or '')
+                ws.cell(row=row_i, column=17, value=r['collected_by_username'])
+                ws.cell(row=row_i, column=18, value=r['remarks'])
+                tot_gross += gross_val
+                tot_ref += ref_val
+                tot_net += net_val
                 row_i += 1
-            ws.cell(row=row_i, column=11, value="TOTAL REVENUE:").font = openpyxl.styles.Font(bold=True)
-            ws.cell(row=row_i, column=12, value=round(total_rev, 2)).font = openpyxl.styles.Font(bold=True, color="166534")
+            ws.cell(row=row_i, column=11, value="TOTALS (ACTIVE):").font = openpyxl.styles.Font(bold=True)
+            ws.cell(row=row_i, column=12, value=round(tot_gross, 2)).font = openpyxl.styles.Font(bold=True)
+            ws.cell(row=row_i, column=13, value=round(tot_ref, 2)).font = openpyxl.styles.Font(bold=True, color="DC2626")
+            ws.cell(row=row_i, column=14, value=round(tot_net, 2)).font = openpyxl.styles.Font(bold=True, color="166534")
             filename = f"internship_revenue_report_{datetime.date.today().isoformat()}.xlsx"
         else:
             ws.title = "Fees Report" if report_type == 'fees' else "Student Report"
             headers = [
                 "Reg No", "Student Name", "Mobile", "Course Name", "College Name",
                 "DOJ", "Duration", "Photo", "Assigned Fee Structure",
-                "Total Fee (INR)", "Fee Paid (INR)", "Pending Balance (INR)",
+                "Total Fee (INR)", "Net Fee Paid (INR)", "Approved Refunds (INR)", "Pending Balance (INR)",
                 "Fee Status", "Last Payment Date", "Status"
             ]
             for col_i, h in enumerate(headers, 1):
@@ -5001,7 +5261,7 @@ class InternshipReportExportView(APIView):
                 cell.font = header_font
                 cell.fill = header_fill
             row_i = 2
-            tot_f = tot_p = tot_b = 0.0
+            tot_f = tot_p = tot_r = tot_b = 0.0
             for s in payload['students']:
                 ws.cell(row=row_i, column=1, value=s['registration_no'])
                 ws.cell(row=row_i, column=2, value=s['student_name'])
@@ -5014,18 +5274,21 @@ class InternshipReportExportView(APIView):
                 ws.cell(row=row_i, column=9, value=s['fee_structure_name'])
                 ws.cell(row=row_i, column=10, value=s['total_fee'])
                 ws.cell(row=row_i, column=11, value=s['total_paid'])
-                ws.cell(row=row_i, column=12, value=s['balance_fee'])
-                ws.cell(row=row_i, column=13, value=s['fee_status'])
-                ws.cell(row=row_i, column=14, value=s['last_payment_date'] or '-')
-                ws.cell(row=row_i, column=15, value=s['status'])
+                ws.cell(row=row_i, column=12, value=s.get('total_refunded', 0))
+                ws.cell(row=row_i, column=13, value=s['balance_fee'])
+                ws.cell(row=row_i, column=14, value=s['fee_status'])
+                ws.cell(row=row_i, column=15, value=s['last_payment_date'] or '-')
+                ws.cell(row=row_i, column=16, value=s['status'])
                 tot_f += float(s['total_fee'] or 0)
                 tot_p += float(s['total_paid'] or 0)
+                tot_r += float(s.get('total_refunded') or 0)
                 tot_b += float(s['balance_fee'] or 0)
                 row_i += 1
             ws.cell(row=row_i, column=9, value="TOTALS:").font = openpyxl.styles.Font(bold=True)
             ws.cell(row=row_i, column=10, value=round(tot_f, 2)).font = openpyxl.styles.Font(bold=True)
             ws.cell(row=row_i, column=11, value=round(tot_p, 2)).font = openpyxl.styles.Font(bold=True, color="166534")
-            ws.cell(row=row_i, column=12, value=round(tot_b, 2)).font = openpyxl.styles.Font(bold=True, color="DC2626")
+            ws.cell(row=row_i, column=12, value=round(tot_r, 2)).font = openpyxl.styles.Font(bold=True, color="B45309")
+            ws.cell(row=row_i, column=13, value=round(tot_b, 2)).font = openpyxl.styles.Font(bold=True, color="DC2626")
             filename = f"internship_{report_type}_report_{datetime.date.today().isoformat()}.xlsx"
 
         for col in ws.columns:
